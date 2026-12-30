@@ -10,6 +10,11 @@ Releases from `2.0.0b6` up to `2.7.0` follow [Semantic Versioning](https://semve
 
 ### Fixed
 
+- Pin the total byte length of MCP Drive and Photos downloads alongside their
+  entity tag, reject contradictory ranges and known file lengths, clamp resumed
+  ranges to the remaining bytes, and return `total_size` so clients can verify
+  full-file assembly.
+
 - Retry sign-in initialization once when Apple responds with HTTP 400 and
   `-900007` before checking the password. Keep the same session and leave
   password and verification code submissions unchanged.
