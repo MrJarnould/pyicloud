@@ -204,13 +204,24 @@ HTTP size, which can differ from the Drive node size. Continuations request at m
 the remaining bytes of the pinned representation; offsets at or beyond its end
 are rejected rather than requesting an invalid range.
 
-Incomplete downloads still require a strong HTTP entity tag. Some Drive content
-servers return valid byte ranges but no such tag, so the first incomplete chunk
-fails with `download_requires_strong_etag`. If the complete resource fits in the
-128 KiB per-call limit, request it from offset zero with a sufficient `max_bytes`
-value instead. Larger resources without a strong tag cannot currently be resumed
-through these tools; a Drive metadata revision or a byte count alone does not
-prove that separate HTTP responses contain the same version.
+Incomplete downloads normally require a strong HTTP entity tag. Ordinary
+private Drive files can also use version evidence from the SDK's data-token
+discovery when the HTTP response has no entity tag. This requires the same
+document identifier, token revision, content and reference signatures, and
+content URL host and path on every continuation. The content signature must
+be part of the content route, either literally or in its equivalent URL-safe
+Base64 encoding. Fresh signed query credentials may change; they
+are not retained in the transfer state. Missing or changed evidence rejects
+the continuation before downloading more bytes. This is an observed Drive
+representation identity, not a locally verified cryptographic digest.
+
+Photos, shared Drive files, package downloads and unsupported Drive routes
+still require a strong HTTP entity tag for incomplete downloads. Weak or
+malformed entity tags cannot start an incomplete transfer. If no supported
+validator is available and the complete resource fits in the 128 KiB per-call
+limit, request it from offset zero with a sufficient `max_bytes` value instead.
+A metadata revision or a byte count alone does not establish representation
+identity.
 
 This Mail slice adds explicitly configured SDK mailbox/message metadata and
 field-aware searches. Body/all search and untrusted MIME reads require an

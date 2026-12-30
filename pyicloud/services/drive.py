@@ -20,6 +20,7 @@ from pyicloud.exceptions import (
     PyiCloudUploadSizeException,
     TokenException,
 )
+from pyicloud.services._drive_download_version import DriveDownloadVersion
 from pyicloud.services._upload_stream import (
     UploadAborted,
     UploadSource,
@@ -97,12 +98,16 @@ class DriveService(BaseService):
         *,
         owner_record_name: str | None = None,
         on_package_download: Callable[[], None] | None = None,
+        on_download_version: Callable[[DriveDownloadVersion | None], None]
+        | None = None,
         **kwargs: Any,
     ) -> Response:
         """Return the raw download response for a Drive file.
 
         If supplied, `on_package_download` runs before downloading via a package
         token, whose serialized byte length can differ from the node's size.
+        An optional `on_download_version` callback observes ordinary data-token
+        version evidence (or None if unavailable) before content dispatch.
         """
         file_params: dict[str, Any] = dict(self.params)
         file_params.update({"document_id": file_id})
@@ -127,9 +132,23 @@ class DriveService(BaseService):
         data_token = response_json.get("data_token")
         if data_token and data_token.get("url"):
             url = validator(data_token["url"]) if validator else data_token["url"]
+            if on_download_version is not None:
+                on_download_version(
+                    DriveDownloadVersion.from_token(
+                        file_id, response_json, data_token, url
+                    )
+                    if (
+                        response.status_code == 200
+                        and zone == CLOUD_DOCS_ZONE
+                        and owner_record_name is None
+                    )
+                    else None
+                )
             return self.session.get(url, params=self.params, **kwargs)
         if package_token and package_token.get("url"):
             url = validator(package_token["url"]) if validator else package_token["url"]
+            if on_download_version is not None:
+                on_download_version(None)
             if on_package_download is not None:
                 on_package_download()
             return self.session.get(url, params=self.params, **kwargs)

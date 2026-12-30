@@ -10,6 +10,10 @@ Releases from `2.0.0b6` up to `2.7.0` follow [Semantic Versioning](https://semve
 
 ### Fixed
 
+- Support resumable MCP downloads of ordinary private Drive files without an
+  HTTP entity tag by binding each continuation to matching data-token revision,
+  content and reference signatures, and the discovered content route.
+
 - Pin the total byte length of MCP Drive and Photos downloads alongside their
   entity tag, reject contradictory ranges and known file lengths, clamp resumed
   ranges to the remaining bytes, and return `total_size` so clients can verify
