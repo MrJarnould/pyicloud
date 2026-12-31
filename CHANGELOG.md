@@ -8,6 +8,10 @@ Releases from `2.0.0b6` up to `2.7.0` follow [Semantic Versioning](https://semve
 
 ## [Unreleased]
 
+### Added
+
+- Photos sync and watch can export edited photos, videos and Live Photo companions with `--size adjusted` or `--size both`.
+
 ### Changed
 
 - `icloud drive download` preserves existing local files by default. Use

@@ -112,9 +112,32 @@ for photo in favorites.photos_between(date(2025, 6, 1), date(2025, 9, 1)):
 Live Photo companion resources can be recognized even when their file type
 is missing. The Python asset properties `has_live_photo_components` and
 `has_unarchived_components` report companion video metadata and alternate
-originals or adjustment sidecars indicated by the master record. The
+originals, edits or adjustment sidecars indicated by the records. The
 `recorded_asset_date` and `recorded_added_date` properties return `None` when
 their timestamps are unavailable.
+
+### Original and edited versions
+
+Sync and watch default to `--size original`. Use `--size adjusted` to prefer
+the asset's full-size JPEG or video edit, falling back to the original when
+there is no usable edit. Use `--size both` to keep originals alongside edits.
+Edited files receive an `-adjusted` suffix. Leave RAW alignment and Live Photo
+size at their defaults for these modes.
+
+An edited Live Photo uses the asset's medium video if available. This can
+be lower resolution than the original. Otherwise sync keeps the original
+companion once under its original name. This exports separate files and
+does not guarantee that importing them into Photos will recreate a Live Photo.
+The sync report identifies the actual resource keys. Missing requested
+components block completion. Edited exports and originals with detected
+edits cannot authorize iCloud deletion. Generated XMP for an edited image
+omits the original orientation to avoid rotating the rendered image again.
+
+For an exact version use `photo.download("adjusted")` or
+`photo.download("adjusted_video")`, or pass the corresponding `--version`
+to `icloud photos download`. These return no data if the version is absent.
+Inspect `photo.resources` for available sizes, filenames and source records
+(`from_asset` is true for asset-level renditions).
 
 ### Safe sync and retention
 

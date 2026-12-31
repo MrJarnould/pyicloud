@@ -183,6 +183,7 @@ def write_xmp_sidecar(
     path: Path,
     asset_record: Any,
     dry_run: bool,
+    adjusted: bool = False,
 ) -> None:
     """Write a generated XMP sidecar only if the destination is unoccupied."""
 
@@ -194,6 +195,8 @@ def write_xmp_sidecar(
     if dry_run or sidecar_path.exists() or sidecar_path.is_symlink():
         return
 
+    if adjusted:
+        metadata.orientation = None
     data = _xmp_bytes(metadata)
     fd, temporary = _create_temporary_xmp(path.parent)
     try:

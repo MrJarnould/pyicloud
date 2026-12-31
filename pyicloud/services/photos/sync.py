@@ -40,7 +40,8 @@ from .state import (
 )
 
 DEFAULT_FOLDER_STRUCTURE = "none"
-PRIMARY_SYNC_VERSIONS = {"original", "medium", "thumb"}
+EDITED_SIZES = {"adjusted", "both"}
+PRIMARY_SYNC_VERSIONS = {"original", "medium", "thumb"} | EDITED_SIZES
 LIVE_PHOTO_SYNC_VERSIONS = {"original", "medium", "thumb"}
 UNSAFE_PATH_COMPONENT_CHARS = re.compile(r"[\x00-\x1f/\\:]+")
 _LOGGER = logging.getLogger(__name__)
@@ -205,7 +206,13 @@ def validate_photo_sync_options(options: PhotoSyncOptions) -> None:
     if options.size not in PRIMARY_SYNC_VERSIONS:
         raise PhotosServiceException(
             f"Unsupported photo size '{options.size}'. Choose from: "
-            "original, medium, thumb."
+            "original, medium, thumb, adjusted, both."
+        )
+    if options.size in EDITED_SIZES and (
+        options.live_photo_size != "original" or options.align_raw != "as-is"
+    ):
+        raise PhotosServiceException(
+            "Edited exports require default Live Photo size and RAW alignment."
         )
     if options.live_photo_size not in LIVE_PHOTO_SYNC_VERSIONS:
         raise PhotosServiceException(
@@ -355,6 +362,14 @@ def run_photo_sync(  # noqa: S3776
             selection_complete = _complete_selection(asset, resources, options)
             if not selection_complete:
                 sync_complete = False
+                if options.size in EDITED_SIZES:
+                    _record_skip(
+                        result,
+                        asset.id,
+                        "asset",
+                        asset.filename,
+                        "incomplete-rendition",
+                    )
             asset_ready_for_delete = not incomplete
             asset_confirmed_local = False
             asset_paths: list[str] = []
@@ -831,9 +846,35 @@ def _iter_sync_assets(  # noqa: S3776
         yield asset
 
 
+def _edited_keys(asset: Any, options: PhotoSyncOptions) -> list[str]:
+    """Pair an edit only with its own video or the original companion."""
+    resources = asset.resources
+    use_edit = _resolve_resource(resources, ["adjusted"]) is not None
+    original = options.size == "both" or not use_edit
+    keys = ["original"] if original else []
+    live = getattr(asset, "is_live_photo", False) and not options.skip_videos
+    if live and original:
+        keys.append("original_video")
+    if use_edit:
+        keys.append("adjusted")
+        if live and _resolve_resource(resources, ["adjusted_video"]):
+            keys.append("adjusted_video")
+        elif live and not original:
+            keys.append("original_video")
+    return keys
+
+
 def _select_resources(
     asset: Any, options: PhotoSyncOptions
 ) -> list[tuple[str, PhotoResource]]:
+    if options.size in EDITED_SIZES:
+        if _intentionally_excluded(asset, options):
+            return []
+        return [
+            (key, asset.resources[key])
+            for key in _edited_keys(asset, options)
+            if key in asset.resources and asset.resources[key].url
+        ]
     resources = apply_align_raw_policy(
         getattr(asset, "resources", {}), options.align_raw
     )
@@ -1095,6 +1136,7 @@ def _apply_local_metadata(
             path=target_path,
             asset_record=getattr(asset, "_asset_record", None),
             dry_run=options.dry_run,
+            adjusted=resource_key == "adjusted",
         )
 
 
@@ -1145,6 +1187,13 @@ def _complete_selection(
     asset: Any, resources: list[tuple[str, PhotoResource]], options: PhotoSyncOptions
 ) -> bool:
     keys = {key for key, _ in resources}
+    if options.size in EDITED_SIZES:
+        return keys == set(_edited_keys(asset, options)) and all(
+            resource.url
+            for key, resource in asset.resources.items()
+            if key in {"adjusted", "adjusted_video"}
+            and not (key == "adjusted_video" and options.skip_videos)
+        )
     wanted = {options.size}
     if options.size == "original" and options.align_raw != "as-is":
         wanted.add("alternative")
@@ -1171,6 +1220,8 @@ def _archival_selection(
     if getattr(asset, "has_unarchived_components", False) or {
         "alternative",
         "sidecar",
+        "adjusted",
+        "adjusted_video",
     }.intersection(asset.resources):
         return False
     required = {"original"}

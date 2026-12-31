@@ -2476,3 +2476,81 @@ def test_until_found_respects_skipped_video() -> None:
         _sync_case(folder, [live, later], skip_videos=True, until_found=1)
         assert live.downloaded_versions == ["original"]
         assert not later.downloaded_versions
+
+
+def _edited_live() -> DummyAsset:
+    asset = _live_sync_asset()
+    for key, ext in (("adjusted", "jpg"), ("adjusted_video", "mov")):
+        asset.resources[key] = PhotoResource(
+            key=key,
+            filename=f"live-adjusted.{ext}",
+            url=f"https://example.invalid/{key}",
+            size=len(f"live:{key}"),
+            type=None,
+            checksum=key,
+        )
+    return asset
+
+
+@pytest.mark.parametrize("size", ["original", "both", "adjusted"])
+def test_edited_pair_preserves_originals(size: str) -> None:
+    """Keep distinct filenames, skip repeat downloads and protect the cloud edit."""
+    with _review_temp() as folder:
+        asset = _edited_live()
+        expected = [] if size == "adjusted" else ["original", "original_video"]
+        if size != "original":
+            expected.extend(["adjusted", "adjusted_video"])
+        result = _sync_case(folder, [asset], size=size, keep_icloud_recent_days=0)
+        assert not asset.deleted
+        assert asset.downloaded_versions == expected
+        assert result.downloaded_count == len(expected)
+        for key in expected:
+            assert (
+                folder / asset.resources[key].filename
+            ).read_bytes() == f"live:{key}".encode()
+        assert _sync_case(folder, [asset], "2", size=size).downloaded_count == 0
+
+
+@pytest.mark.parametrize("size", ["adjusted", "both"])
+def test_edited_video_fallback(size: str) -> None:
+    """The original companion is selected exactly once under its actual key."""
+    with _review_temp() as folder:
+        asset = _edited_live()
+        del asset.resources["adjusted_video"]
+        _sync_case(folder, [asset], size=size)
+        assert asset.downloaded_versions.count("original_video") == 1
+        assert "adjusted" in asset.downloaded_versions
+
+
+def test_unavailable_edit_retries_and_respects_filters() -> None:
+    """Retry a missing URL without treating the fallback as an edit."""
+    with _review_temp() as folder:
+        asset = _edited_live()
+        asset.resources["adjusted"].url = None
+        _sync_case(folder, [asset], size="adjusted", skip_videos=True)
+        assert asset.downloaded_versions == ["original"]
+        asset.resources["adjusted"].url = "https://example.invalid/new"
+        _sync_case(folder, [asset], size="adjusted", skip_videos=True)
+        assert asset.downloaded_versions == ["original", "adjusted"]
+        _sync_case(folder, [asset], size="both", skip_live_photos=True)
+        assert len(asset.downloaded_versions) == 2
+
+
+def test_adjusted_sidecar_omits_original_orientation() -> None:
+    """The edited rendering already incorporates the orientation adjustment."""
+    with (
+        _review_temp() as folder,
+        patch.object(materialize_module, "_extract_orientation", return_value=6),
+    ):
+        _sync_case(folder, [_edited_live()], size="both", xmp_sidecar=True)
+        assert "tiff:Orientation" in (folder / "live.jpg.xmp").read_text()
+        assert "tiff:Orientation" not in (folder / "live-adjusted.jpg.xmp").read_text()
+
+
+def test_edited_size_rejects_conflicting_options() -> None:
+    """Edited pairs have their own companion selection policy."""
+    with (
+        _review_temp() as folder,
+        pytest.raises(PhotosServiceException, match="Edited exports"),
+    ):
+        _sync_case(folder, [], size="both", live_photo_size="thumb")

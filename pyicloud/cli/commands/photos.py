@@ -827,7 +827,9 @@ def photos_download(
     library: str = typer.Option("root", "--library", help=_PHOTO_LIBRARY_KEY_HELP),
     output: Path = typer.Option(..., "--output", help="Destination file path."),
     version: str = typer.Option(
-        "original", "--version", help="Photo version to download."
+        "original",
+        "--version",
+        help="Photo version, including adjusted or adjusted_video.",
     ),
     username: UsernameOption = None,
     session_dir: SessionDirOption = None,
@@ -916,7 +918,7 @@ def photos_sync(
     size: str = typer.Option(
         "original",
         "--size",
-        help="Primary photo size to sync: original, medium, or thumb.",
+        help="Media to sync: original, medium, thumb, adjusted, or both.",
     ),
     live_photo_size: str = typer.Option(
         "original",
@@ -1093,7 +1095,7 @@ def photos_watch(  # noqa: S3776
     size: str = typer.Option(
         "original",
         "--size",
-        help="Primary photo size to sync: original, medium, or thumb.",
+        help="Media to sync: original, medium, thumb, adjusted, or both.",
     ),
     live_photo_size: str = typer.Option(
         "original",
