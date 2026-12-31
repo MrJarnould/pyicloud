@@ -265,7 +265,8 @@ class SQLitePhotoSyncState:
         if value is None:
             self.conn.execute(
                 "DELETE FROM sync_meta "
-                "WHERE key IN ('sync_cursor', 'verified_sync_cursor')"
+                "WHERE key IN ('sync_cursor', 'verified_sync_cursor',"
+                " 'cleanup_evidence')"
             )
         else:
             self.conn.execute(

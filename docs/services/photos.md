@@ -147,8 +147,12 @@ recorded in each file claim. A shared database requires a known zone owner.
 Older claims without this binding stay protected. To establish a new mirror,
 sync into an empty destination and keep the old files until verified.
 
-Moving requires two matching complete inventories in the same run and a
-stable library token. Each eligible file moves into a private directory under
+Run the move command twice. The first records `awaiting-second-scan` for
+eligible files. The second requires the same deleted revision. Reports never
+advance confirmation. A new full sync resets it. Each move run checks two
+matching complete inventories, a stable library token, a full zone change
+feed and a fresh lookup. Active references, including hidden ones, protect
+the same master. Each eligible file moves into a private directory under
 `.pyicloud-state/recovery` on the same filesystem. Files remain there until
 restored and still consume disk space. Keep this directory private and backed
 up. If a batch stops partway through, inspect the recovery list before retrying.

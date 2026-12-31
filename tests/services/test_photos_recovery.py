@@ -29,6 +29,18 @@ from tests.services.test_photos_sync import (
 )
 
 
+@pytest.fixture(autouse=True)
+def fixture_removals(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Supply revisions from the synthetic Shared Library."""
+
+    def evidence(library: Any, missing: set[str], _active: set[str]) -> dict[str, str]:
+        return {
+            name: "revision" for name in missing if library.confirms_asset_removed(name)
+        }
+
+    monkeypatch.setattr("pyicloud.services.photos.recovery.removal_evidence", evidence)
+
+
 class Inventory(DummyAlbum):
     """Expose the reported count independently from enumeration."""
 
@@ -79,6 +91,9 @@ def test_report_move_inspect_restore() -> None:
         }
         assert not inspect_recovery(folder)
         library.confirms_asset_removed.assert_called_once_with("live")
+        first = shared_cleanup(service, options, move=True)
+        assert [item.status for item in first] == ["awaiting-second-scan"] * 2
+        assert not inspect_recovery(folder)
         moved = shared_cleanup(service, options, move=True)
         assert len(moved) == 2
         assert not shared_cleanup(service, options)
@@ -170,6 +185,10 @@ def test_untrusted_recovery_state() -> None:
     """Reject damaged media, malformed receipts and redirected paths."""
     with _review_temp() as folder:
         service, options, _ = mirror(folder)
+        assert (
+            shared_cleanup(service, options, move=True)[0].status
+            == "awaiting-second-scan"
+        )
         token = shared_cleanup(service, options, move=True)[0].recovery_id
         root = folder / ".pyicloud-state" / "recovery"
         slot = root / token
@@ -230,3 +249,26 @@ def test_refuse_unknown_shared_owner() -> None:
         with pytest.raises(PhotosServiceException, match="identity"):
             shared_cleanup(service, options, move=True)
         assert (folder / "photo.jpg").is_file()
+
+
+def test_recovery_requires_consecutive_complete_scans() -> None:
+    """An incomplete run or changed library token cancels a prior observation."""
+    with _review_temp() as folder:
+        service, options, library = mirror(folder)
+        assert (
+            shared_cleanup(service, options, move=True)[0].status
+            == "awaiting-second-scan"
+        )
+        library.all.count = 1
+        with pytest.raises(PhotosServiceException, match="Incomplete"):
+            shared_cleanup(service, options, move=True)
+        library.all.count = 0
+        assert (
+            shared_cleanup(service, options, move=True)[0].status
+            == "awaiting-second-scan"
+        )
+        library.sync_cursor.side_effect = ["start", "start", "changed"]
+        with pytest.raises(PhotosServiceException, match="changed"):
+            shared_cleanup(service, options, move=True)
+        assert (folder / "photo.jpg").is_file()
+        assert not inspect_recovery(folder)

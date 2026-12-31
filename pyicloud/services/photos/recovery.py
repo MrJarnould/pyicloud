@@ -12,6 +12,7 @@ import re
 import secrets
 from typing import Any
 
+from ._cleanup import generation, removal_evidence
 from .exceptions import PhotosServiceException
 from .state import (
     SYNC_STATE_DIRECTORY,
@@ -53,29 +54,28 @@ def _storage(directory: Path) -> Path:
     return recovery
 
 
-def _inventory(library: Any) -> set[str]:
+def _inventory(library: Any) -> dict[str, str]:
     album = library.all
-    names = [asset.id for asset in album.photos]
-    present = set(names)
-    if not all(names) or len(names) != len(present) or len(present) != len(album):
+    expected = len(album)
+    present = {asset.id: getattr(asset, "master_id", "") for asset in album.photos}
+    if not all(present) or expected != len(present) or len(present) != len(album):
         raise PhotosServiceException("Incomplete Shared Library inventory.")
     return present
 
 
 def _removed(
     library: Any, entries: list[SyncedPhotoResource], move: bool
-) -> dict[str, bool]:
+) -> tuple[dict[str, str], str]:
     cursor = _sync_cursor(library, None)
     present = _inventory(library)
     if move and present != _inventory(library):
         raise PhotosServiceException("Shared Library inventories disagree.")
-    missing = {entry.asset_id for entry in entries} - present
-    confirmed = {
-        name: library.confirms_asset_removed(name) is True for name in sorted(missing)
-    }
+    missing = {entry.asset_id for entry in entries} - present.keys()
+    evidence = removal_evidence(library, missing, set(present.values()))
+    confirmed = {name: evidence.get(name, "") for name in missing}
     if not cursor or _sync_cursor(library, None) != cursor:
         raise PhotosServiceException("Shared Library changed during inspection.")
-    return confirmed
+    return confirmed, cursor
 
 
 def _stash(
@@ -177,7 +177,8 @@ def shared_cleanup(
                 "A completed sync for this account is required."
             )
         entries = list(state.iter_resources())
-        missing = _removed(library, entries, move)
+        previous = generation(state, {} if move else None)
+        missing, cursor = _removed(library, entries, move)
         if _claim_scope(options, owner, library) != scope:
             raise PhotosServiceException(
                 "Shared Library identity changed during inspection."
@@ -188,11 +189,18 @@ def shared_cleanup(
             if not missing[entry.asset_id]:
                 results.append(RecoveryItem(entry.relative_path, "unconfirmed"))
                 continue
-            item = _review_entry(options, registry, scope, entry, move)
+            ready = previous.get(entry.asset_id) == missing[entry.asset_id]
+            if move and ready and _sync_cursor(library, None) != cursor:
+                raise PhotosServiceException("Shared Library changed before recovery.")
+            item = _review_entry(options, registry, scope, entry, move and ready)
+            if move and item.status == "candidate":
+                item = RecoveryItem(entry.relative_path, "awaiting-second-scan")
             results.append(item)
             if item.status == "moved":
                 state.delete_resource(entry.asset_id, entry.resource_key)
                 registry.delete_resource(_path_key(entry.relative_path), "path")
+        if move:
+            generation(state, missing)
     return results
 
 

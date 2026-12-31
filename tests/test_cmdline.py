@@ -7680,11 +7680,13 @@ def test_photos_shared_cleanup_cli() -> None:
         assert _invoke(api, "photos", "sync", *args).exit_code == 0
         library = api.photos.libraries[key]
         library.all = FakePhotoAlbum("Library", [])
-        with patch.object(
-            library, "confirms_asset_removed", return_value=True, create=True
+        with patch(
+            "pyicloud.services.photos.recovery.removal_evidence",
+            side_effect=lambda _, names, _active: {name: "revision" for name in names},
         ):
             report = _invoke(api, *command)
             assert "candidate" in report.stdout
+            assert "awaiting-second-scan" in _invoke(api, *command, "--move").stdout
             moved = _invoke(api, *command, "--move", output_format="json")
             token = json.loads(moved.stdout)[0]["recovery_id"]
         offline = ("photos", "recovery", "--directory", str(folder))
