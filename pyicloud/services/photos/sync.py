@@ -43,7 +43,11 @@ from .state import (
 DEFAULT_FOLDER_STRUCTURE = "none"
 PRIMARY_SYNC_VERSIONS = {"original", "medium", "thumb"}
 LIVE_PHOTO_SYNC_VERSIONS = {"original", "medium", "thumb"}
-UNSAFE_PATH_COMPONENT_CHARS = re.compile(r"[\x00-\x1f/\\:]+")
+UNSAFE_PATH_COMPONENT_CHARS = re.compile(r'[\x00-\x1f/\\:<>"|?*]+')
+WINDOWS_DEVICE_NAME = re.compile(
+    r"(?:CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|COM[1-9¹²³]|LPT[1-9¹²³])",
+    re.IGNORECASE,
+)
 _LOGGER = logging.getLogger(__name__)
 
 
@@ -1007,14 +1011,36 @@ def _safe_relative_folder(folder: str) -> str:
     return PurePosixPath(*parts).as_posix()
 
 
+def _reserved_device_name(value: str) -> bool:
+    # DOS devices remain reserved with extensions and spaces before the dot.
+    return (
+        WINDOWS_DEVICE_NAME.fullmatch(value.partition(".")[0].rstrip(" ")) is not None
+    )
+
+
 def _sanitize_path_component(value: str, *, fallback: str) -> str:
-    sanitized = UNSAFE_PATH_COMPONENT_CHARS.sub("-", value).strip()
-    if sanitized in {"", ".", ".."}:
+    sanitized = UNSAFE_PATH_COMPONENT_CHARS.sub("-", value).strip().rstrip(" .")
+    if not sanitized:
         return fallback
+    if _reserved_device_name(sanitized):
+        return f"_{sanitized}"
     return sanitized
 
 
+def _portable_component(value: str) -> bool:
+    return bool(
+        value
+        and not value.endswith((" ", "."))
+        and not UNSAFE_PATH_COMPONENT_CHARS.search(value)
+        and not _reserved_device_name(value)
+    )
+
+
 def _safe_target_path(directory: Path, relative_path: str) -> Path:
+    if any(not _portable_component(part) for part in relative_path.split("/")):
+        raise PhotosServiceException(
+            f"Refusing non-portable sync path: {relative_path}"
+        )
     base = directory.resolve(strict=False)
     if PurePosixPath(_path_key(relative_path)).parts[:1] == (SYNC_STATE_DIRECTORY,):
         raise PhotosServiceException("Refusing to access internal sync state.")

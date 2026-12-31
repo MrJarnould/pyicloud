@@ -91,6 +91,8 @@
     "compressobj",
     "condstore",
     "conftest",
+    "conin",
+    "conout",
     "contentws",
     "coveragerc",
     "crdt",

@@ -116,6 +116,21 @@ originals or adjustment sidecars indicated by the master record. The
 `recorded_asset_date` and `recorded_added_date` properties return `None` when
 their timestamps are unavailable.
 
+### Portable export names
+
+Sync and watch generate Windows-compatible filename and folder components on
+all platforms. Invalid characters become hyphens, trailing dots and spaces
+are removed, and reserved device names such as `CON.jpg` receive a leading
+underscore. Media filenames and their sidecars use the same sanitized paths.
+Filename collisions between managed resources continue to receive unique
+suffixes.
+
+Previously tracked non-portable paths are reported as unsafe and left untouched.
+Use a new destination to export these assets with portable names; existing
+files are never renamed automatically. Explicit standalone download destinations
+and the original names exposed by the SDK are unchanged. Filesystem length
+limits still apply.
+
 ### Safe sync and retention
 
 Sync requires a unique live zone for the requested owner. Duplicate matching
