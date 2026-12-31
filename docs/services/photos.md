@@ -116,6 +116,48 @@ originals or adjustment sidecars indicated by the master record. The
 `recorded_asset_date` and `recorded_added_date` properties return `None` when
 their timestamps are unavailable.
 
+### Recoverable Shared Library cleanup
+
+Use `shared-cleanup` on an existing, complete Shared Library mirror. It reports
+local files whose assets disappeared from the library. It never changes iCloud.
+Ordinary sync and watch do not run this command.
+
+Use the exact library key from `icloud photos libraries`, the original sync
+directory and the same `--folder-structure`. Only full, unfiltered mirrors
+with default renditions and state location are supported.
+
+```bash
+icloud photos shared-cleanup --directory ./mirror --library "$LIBRARY"
+```
+
+Review the report before adding `--move`. A `candidate` has a confirmed
+remote removal and an unchanged file with a matching ownership record.
+An `unconfirmed` asset lacks positive removal evidence. A `protected` path
+failed local checks or was archived. Untracked files and XMP sidecars stay
+in place. Files are assessed individually, including both parts of Live Photos.
+
+```bash
+icloud photos shared-cleanup --directory ./mirror --library "$LIBRARY" --move
+icloud photos recovery --directory ./mirror
+icloud photos recovery --directory ./mirror --restore "$RECOVERY_ID"
+```
+
+Moving requires two matching complete inventories in the same run and a
+stable library token. Each eligible file moves into a private directory under
+`.pyicloud-state/recovery` on the same filesystem. Files remain there until
+restored and still consume disk space. Keep this directory private and backed
+up. If a batch stops partway through, inspect the recovery list before retrying.
+Inspect `unverified` entries manually.
+
+Listing and restoring work offline and print JSON. Restore checks the digest,
+requires hard link support and refuses occupied destinations. Restored files
+are user-managed. A subsequent sync may create a separate copy.
+
+Python callers can import `shared_cleanup`, `inspect_recovery` and
+`restore_photo` from `pyicloud.services.photos.recovery`. Use
+`shared_cleanup(api.photos, options)` to preview and pass `move=True` to move.
+The offline functions accept a destination path, plus a recovery ID for restore.
+
 ### Select and route Photos exports
 
 Both `icloud photos sync` and `icloud photos watch` accept these options.

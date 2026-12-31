@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 from collections.abc import Iterator
+from dataclasses import asdict
 from datetime import date, datetime, timedelta, timezone
 from functools import partial
 from itertools import islice
 from pathlib import Path
+import sqlite3
 import time
 from typing import Any
 
@@ -44,6 +46,11 @@ from pyicloud.services.photos import (
 from pyicloud.services.photos.constants import (
     legacy_shared_stream_unsupported_message,
     unsupported_shared_library_album_message,
+)
+from pyicloud.services.photos.recovery import (
+    inspect_recovery,
+    restore_photo,
+    shared_cleanup,
 )
 from pyicloud.services.photos.sync import validate_photo_sync_options
 
@@ -1409,3 +1416,84 @@ def photos_watch(  # noqa: S3776
         raise CLIAbort(str(err)) from err
     except KeyboardInterrupt as err:
         raise typer.Exit(code=130) from err
+
+
+@app.command("shared-cleanup")
+def photos_shared_cleanup(
+    ctx: typer.Context,
+    directory: Path = typer.Option(
+        ..., "--directory", exists=True, file_okay=False, resolve_path=True
+    ),
+    library: str = typer.Option(..., "--library"),
+    folder_structure: str = typer.Option("none", "--folder-structure"),
+    move: bool = typer.Option(
+        False, "--move", help="Move confirmed local orphans into recovery."
+    ),
+    username: UsernameOption = None,
+    session_dir: SessionDirOption = None,
+    http_proxy: HttpProxyOption = None,
+    https_proxy: HttpsProxyOption = None,
+    no_verify_ssl: NoVerifySslOption = False,
+    output_format: OutputFormatOption = DEFAULT_OUTPUT_FORMAT,
+    log_level: LogLevelOption = DEFAULT_LOG_LEVEL,
+) -> None:
+    """Report local Shared Library cleanup candidates without downloading media."""
+    state, api, photos = _resolve_photos_service(
+        ctx,
+        username=username,
+        session_dir=session_dir,
+        http_proxy=http_proxy,
+        https_proxy=https_proxy,
+        no_verify_ssl=no_verify_ssl,
+        output_format=output_format,
+        log_level=log_level,
+    )
+    options = PhotoSyncOptions(
+        directory, library=library, folder_structure=folder_structure
+    )
+    try:
+        items = service_call(
+            "Photos",
+            lambda: shared_cleanup(photos, options, move=move),
+            account_name=api.account_name,
+        )
+    except (PhotosServiceException, OSError, sqlite3.Error) as err:
+        raise CLIAbort(str(err)) from err
+    if state.json_output:
+        state.write_json([asdict(item) for item in items])
+    else:
+        state.console.print(
+            console_table(
+                "Shared Library cleanup",
+                ["Path", "Status", "Recovery ID"],
+                [(item.path, item.status, item.recovery_id) for item in items],
+            )
+        )
+
+
+@app.command("recovery")
+def photos_recovery(
+    directory: Path = typer.Option(
+        ..., "--directory", exists=True, file_okay=False, resolve_path=True
+    ),
+    restore: str | None = typer.Option(
+        None, "--restore", help="Restore one recovery ID without replacing files."
+    ),
+) -> None:
+    """List local recovery files or restore one offline. Output is JSON."""
+    try:
+        items = (
+            inspect_recovery(directory)
+            if restore is None
+            else [restore_photo(directory, restore)]
+        )
+    except (
+        PhotosServiceException,
+        OSError,
+        sqlite3.Error,
+        ValueError,
+        TypeError,
+        KeyError,
+    ) as err:
+        raise CLIAbort(str(err)) from err
+    typer.echo(to_json_string([asdict(item) for item in items]))

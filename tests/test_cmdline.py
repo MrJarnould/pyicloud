@@ -89,6 +89,7 @@ from pyicloud.services.reminders.models import (
     URLAttachment,
     VehicleTrigger,
 )
+from tests.services.test_photos_sync import _review_temp
 
 account_index_module = importlib.import_module("pyicloud.cli.account_index")
 cli_module = importlib.import_module("pyicloud.cli.app")
@@ -7664,3 +7665,30 @@ def test_photos_selection_cli(command: str) -> None:
     run = payload[0] if command == "watch" else payload
     assert run["listed_count"] == 1
     assert run["exported_count"] == 0
+
+
+def test_photos_shared_cleanup_cli() -> None:
+    """Preview, explicitly move, list offline and restore through the CLI."""
+
+    with _review_temp() as folder:
+        api = FakeAPI()
+        key = "shared:SharedSync-TESTZONE"
+        args = ("--directory", str(folder), "--library", key)
+        command = ("photos", "shared-cleanup", *args)
+        assert _invoke(api, *command).exit_code != 0
+        assert _invoke(api, "photos", "sync", *args).exit_code == 0
+        library = api.photos.libraries[key]
+        library.all = FakePhotoAlbum("Library", [])
+        with patch.object(
+            library, "confirms_asset_removed", return_value=True, create=True
+        ):
+            report = _invoke(api, *command)
+            assert "candidate" in report.stdout
+            moved = _invoke(api, *command, "--move", output_format="json")
+            token = json.loads(moved.stdout)[0]["recovery_id"]
+        offline = ("photos", "recovery", "--directory", str(folder))
+        listing = _runner().invoke(app, list(offline))
+        assert json.loads(listing.stdout)[0]["status"] == "available"
+        restored = _runner().invoke(app, [*offline, "--restore", token])
+        assert json.loads(restored.stdout)[0]["status"] == "restored"
+        assert _runner().invoke(app, [*offline, "--restore", token]).exit_code != 0

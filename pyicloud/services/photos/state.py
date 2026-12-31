@@ -218,6 +218,15 @@ class SQLitePhotoSyncState:
         assert self._conn is not None
         return self._conn
 
+    def has_owner(self, owner: str) -> bool:
+        """Check existing ownership without adopting an unbound mirror."""
+        return (
+            self.conn.execute(
+                "SELECT 1 FROM sync_meta WHERE key = 'owner' AND value = ?", (owner,)
+            ).fetchone()
+            is not None
+        )
+
     def bind_owner(self, owner: str | None) -> bool:
         """Bind state to an account without accepting a different owner."""
         row = self.conn.execute(
