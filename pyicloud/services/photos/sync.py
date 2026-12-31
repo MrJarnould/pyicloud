@@ -29,6 +29,7 @@ from .exceptions import PhotosServiceException
 from .materialize import (
     apply_align_raw_policy,
     has_exportable_xmp,
+    matches_xmp_export,
     set_exif_datetime_if_missing,
     verified_xmp_sidecar,
     write_xmp_sidecar,
@@ -980,7 +981,9 @@ def _routed_path(asset: Any, resource: Any, key: str, options: PhotoSyncOptions)
 def _export_sidecar(
     asset: Any, options: PhotoSyncOptions, result: PhotoSyncResult, reserved: set[str]
 ) -> None:
-    relative = _routed_path(asset, asset, "original", options)
+    # Match the extension chosen by the media mapper, even without a CDN URL.
+    original = getattr(asset, "resources", {}).get("original") or asset
+    relative = _routed_path(asset, original, "original", options)
     name = relative + ".xmp"
     record = getattr(asset, "_asset_record", None)
     if _path_key(name) in reserved:
@@ -996,7 +999,7 @@ def _export_sidecar(
         if sidecar.exists():
             reason = (
                 "already-current"
-                if verified_xmp_sidecar(path, record)
+                if matches_xmp_export(path, record)
                 else "xmp-conflict"
             )
             _record_skip(result, asset.id, "xmp", name, reason)
@@ -1007,7 +1010,7 @@ def _export_sidecar(
             return
         path.parent.mkdir(parents=True, exist_ok=True)
         write_xmp_sidecar(path=path, asset_record=record, dry_run=False)
-        if not verified_xmp_sidecar(path, record):
+        if not matches_xmp_export(path, record):
             _record_skip(result, asset.id, "xmp", name, "xmp-conflict")
             return
     except (PhotosServiceException, OSError, ValueError, OverflowError):

@@ -21,6 +21,8 @@ Releases from `2.0.0b6` up to `2.7.0` follow [Semantic Versioning](https://semve
 
 ### Fixed
 
+- Metadata-only Photos exports match the original resource name and verify the generated sidecar independently of remote retention.
+
 - Photos sync and watch count complete assets for `--until-found` so a current still cannot hide a missing Live Photo video.
 
 - Photos sync retries incomplete album scans and skips local and remote deletion when album counts disagree.

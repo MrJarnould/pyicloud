@@ -2707,3 +2707,23 @@ def test_selection_identity() -> None:
             })
             == 4
         )
+
+
+def test_metadata_export_uses_mapped_original_name() -> None:
+    """The XMP stem follows the media name even if the URL has expired."""
+    with _review_temp() as folder:
+        asset = DummyAsset("a", "photo.jpeg")
+        asset.resources["original"].filename = "photo.JPG"
+        asset.resources["original"].url = None
+        with patch.object(
+            sync_module, "verified_xmp_sidecar", return_value=False
+        ) as verify:
+            result = _sync_case(folder, [asset], xmp_only=True)
+            assert result.exported_count == 1
+            assert result.items[0].path == "photo.JPG.xmp"
+            assert (
+                _sync_case(folder, [asset], xmp_only=True).items[0].reason
+                == "already-current"
+            )
+            verify.assert_not_called()
+        assert not asset.downloaded_versions

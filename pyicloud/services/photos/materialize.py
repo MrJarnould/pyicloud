@@ -174,20 +174,34 @@ def verified_xmp_sidecar(path: Path, asset_record: Any) -> bool:
         if metadata is None:
             return False
         expected = _xmp_bytes(metadata)
-        # Serialization alone can leave invalid XML control characters.
-        ElementTree.fromstring(expected)
-        before = sidecar.lstat()
-        if not stat.S_ISREG(before.st_mode) or before.st_size != len(expected):
-            return False
-        with sidecar.open("rb") as handle:
-            if handle.read(len(expected) + 1) != expected:
-                return False
-        after = sidecar.lstat()
-        return (
-            os.path.samestat(before, after) and before.st_ctime_ns == after.st_ctime_ns
+        return _matches_sidecar(sidecar, expected)
+    except (OSError, ValueError, OverflowError, ElementTree.ParseError):
+        return False
+
+
+def matches_xmp_export(path: Path, asset_record: Any) -> bool:
+    """Compare with ordinary export bytes, never used to authorize deletion."""
+    try:
+        metadata = build_xmp_metadata(asset_record)
+        return metadata is not None and _matches_sidecar(
+            path.with_name(f"{path.name}.xmp"), _xmp_bytes(metadata)
         )
     except (OSError, ValueError, OverflowError, ElementTree.ParseError):
         return False
+
+
+def _matches_sidecar(sidecar: Path, expected: bytes) -> bool:
+    """Verify serialized bytes against a stable, regular file."""
+    # Serialization alone can leave invalid XML control characters.
+    ElementTree.fromstring(expected)
+    before = sidecar.lstat()
+    if not stat.S_ISREG(before.st_mode) or before.st_size != len(expected):
+        return False
+    with sidecar.open("rb") as handle:
+        if handle.read(len(expected) + 1) != expected:
+            return False
+    after = sidecar.lstat()
+    return os.path.samestat(before, after) and before.st_ctime_ns == after.st_ctime_ns
 
 
 def _xmp_bytes(metadata: PhotoXmpMetadata) -> bytes:
