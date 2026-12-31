@@ -45,7 +45,11 @@ from .state import (
 DEFAULT_FOLDER_STRUCTURE = "none"
 PRIMARY_SYNC_VERSIONS = {"original", "medium", "thumb"}
 LIVE_PHOTO_SYNC_VERSIONS = {"original", "medium", "thumb"}
-UNSAFE_PATH_COMPONENT_CHARS = re.compile(r"[\x00-\x1f/\\:]+")
+UNSAFE_PATH_COMPONENT_CHARS = re.compile(r'[\x00-\x1f/\\:<>"|?*]+')
+WINDOWS_DEVICE_NAME = re.compile(
+    r"(?:CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|COM[1-9¹²³]|LPT[1-9¹²³])",
+    re.IGNORECASE,
+)
 _LOGGER = logging.getLogger(__name__)
 
 
@@ -502,12 +506,11 @@ def run_photo_sync(  # noqa: S3776
                         or _owned_verified(registry, claimant, target_path, manifest)
                     )
                 )
-                if (
-                    current
-                    and manifest is not None
-                    and not manifest.checksum
-                    and not preview
-                ):
+                token = getattr(resource, "file_checksum", None)
+                needs_revision = manifest is not None and (
+                    not manifest.checksum or token != manifest.file_checksum
+                )
+                if current and manifest is not None and needs_revision and not preview:
                     data = _download_source(asset, resource_key, options)
                     if data is None or not _valid_download(data, resource):
                         _record_skip(
@@ -531,6 +534,9 @@ def run_photo_sync(  # noqa: S3776
                         or (manifest.local_digest if not manifest.edited else None)
                     )
                 if current and manifest is not None:
+                    if not preview and token != manifest.file_checksum:
+                        manifest = replace(manifest, file_checksum=token)
+                        state.upsert_resource(manifest)
                     result.items.append(
                         PhotoSyncItem(
                             asset_id=asset.id,
@@ -538,7 +544,7 @@ def run_photo_sync(  # noqa: S3776
                             path=relative_path,
                             action="skipped",
                             reason="conditional-on-remote-revision"
-                            if preview and not manifest.checksum
+                            if preview and needs_revision
                             else "already-current",
                         )
                     )
@@ -559,7 +565,7 @@ def run_photo_sync(  # noqa: S3776
                         sync_complete = False
                         asset_ready_for_delete = False
                         continue
-                    if not preview or manifest.checksum:
+                    if not preview or not needs_revision:
                         current_resources += 1
                     continue
 
@@ -642,6 +648,7 @@ def run_photo_sync(  # noqa: S3776
                     relative_path=relative_path,
                     size=resource.size,
                     checksum=getattr(resource, "checksum", None),
+                    file_checksum=getattr(resource, "file_checksum", None),
                     downloaded_at=datetime.now(timezone.utc).isoformat(),
                     local_digest=digest,
                     archived=manifest.archived if manifest else False,
@@ -1146,14 +1153,36 @@ def _safe_relative_folder(folder: str) -> str:
     return PurePosixPath(*parts).as_posix()
 
 
+def _reserved_device_name(value: str) -> bool:
+    # DOS devices remain reserved with extensions and spaces before the dot.
+    return (
+        WINDOWS_DEVICE_NAME.fullmatch(value.partition(".")[0].rstrip(" ")) is not None
+    )
+
+
 def _sanitize_path_component(value: str, *, fallback: str) -> str:
-    sanitized = UNSAFE_PATH_COMPONENT_CHARS.sub("-", value).strip()
-    if sanitized in {"", ".", ".."}:
+    sanitized = UNSAFE_PATH_COMPONENT_CHARS.sub("-", value).strip().rstrip(" .")
+    if not sanitized:
         return fallback
+    if _reserved_device_name(sanitized):
+        return f"_{sanitized}"
     return sanitized
 
 
+def _portable_component(value: str) -> bool:
+    return bool(
+        value
+        and not value.endswith((" ", "."))
+        and not UNSAFE_PATH_COMPONENT_CHARS.search(value)
+        and not _reserved_device_name(value)
+    )
+
+
 def _safe_target_path(directory: Path, relative_path: str) -> Path:
+    if any(not _portable_component(part) for part in relative_path.split("/")):
+        raise PhotosServiceException(
+            f"Refusing non-portable sync path: {relative_path}"
+        )
     base = directory.resolve(strict=False)
     if PurePosixPath(_path_key(relative_path)).parts[:1] == (SYNC_STATE_DIRECTORY,):
         raise PhotosServiceException("Refusing to access internal sync state.")
@@ -1184,6 +1213,10 @@ def _is_current_file(
     return (
         resource.size == manifest.size
         and getattr(resource, "checksum", None) == manifest.checksum
+        and (
+            manifest.file_checksum is None
+            or getattr(resource, "file_checksum", None) == manifest.file_checksum
+        )
     )
 
 

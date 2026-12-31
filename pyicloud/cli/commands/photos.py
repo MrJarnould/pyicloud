@@ -43,6 +43,7 @@ from pyicloud.services.photos import (
     PhotosSharedAlbumCopyError,
     PhotoSyncOptions,
 )
+from pyicloud.services.photos.adoption import adopt_photo_mirror
 from pyicloud.services.photos.constants import (
     legacy_shared_stream_unsupported_message,
     unsupported_shared_library_album_message,
@@ -1416,6 +1417,59 @@ def photos_watch(  # noqa: S3776
         raise CLIAbort(str(err)) from err
     except KeyboardInterrupt as err:
         raise typer.Exit(code=130) from err
+
+
+@app.command("adopt")
+def photos_adopt(
+    ctx: typer.Context,
+    directory: Path = typer.Option(
+        ..., "--directory", exists=True, file_okay=False, resolve_path=True
+    ),
+    library: str = typer.Option("root", "--library"),
+    folder_structure: str = typer.Option("none", "--folder-structure"),
+    apply: bool = typer.Option(
+        False, "--apply", help="Record verified files as protected mirror entries."
+    ),
+    username: UsernameOption = None,
+    session_dir: SessionDirOption = None,
+    http_proxy: HttpProxyOption = None,
+    https_proxy: HttpsProxyOption = None,
+    no_verify_ssl: NoVerifySslOption = False,
+    output_format: OutputFormatOption = DEFAULT_OUTPUT_FORMAT,
+    log_level: LogLevelOption = DEFAULT_LOG_LEVEL,
+) -> None:
+    """Verify existing mirror files against iCloud without modifying media."""
+    state, api, photos = _resolve_photos_service(
+        ctx,
+        username=username,
+        session_dir=session_dir,
+        http_proxy=http_proxy,
+        https_proxy=https_proxy,
+        no_verify_ssl=no_verify_ssl,
+        output_format=output_format,
+        log_level=log_level,
+    )
+    options = PhotoSyncOptions(
+        directory, library=library, folder_structure=folder_structure
+    )
+    try:
+        items = service_call(
+            "Photos",
+            lambda: adopt_photo_mirror(photos, options, apply=apply),
+            account_name=api.account_name,
+        )
+    except (PhotosServiceException, OSError, sqlite3.Error) as err:
+        raise CLIAbort(str(err)) from err
+    if state.json_output:
+        state.write_json([asdict(item) for item in items])
+    else:
+        state.console.print(
+            console_table(
+                "Photos mirror adoption",
+                ["Path", "Status"],
+                [(item.path, item.status) for item in items],
+            )
+        )
 
 
 @app.command("shared-cleanup")

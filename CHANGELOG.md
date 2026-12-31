@@ -10,6 +10,8 @@ Releases from `2.0.0b6` up to `2.7.0` follow [Semantic Versioning](https://semve
 
 ### Added
 
+- Verify existing Photos mirror files and optionally adopt matching originals as protected archive entries.
+
 - Report or move verified local Shared Library files into recovery and restore them offline.
 
 - Filter Photos sync and watch by filename, capture time or media type, route files to subdirectories and export XMP without downloading media.

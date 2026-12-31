@@ -2707,3 +2707,106 @@ def test_selection_identity() -> None:
             })
             == 4
         )
+
+
+def test_migrate_file_checksum_without_duplicate() -> None:
+    """Upgrade an old manifest only after comparing the remote bytes again."""
+    with _review_temp() as folder:
+        asset = DummyAsset("a", "a.jpg")
+        _sync_case(folder, [asset])
+        path = PhotoSyncOptions(folder).state_path()
+        with sqlite3.connect(path) as db:
+            db.execute("ALTER TABLE synced_resources DROP COLUMN file_checksum")
+        db.close()
+        resource = asset.resources["original"]
+        resource.file_checksum = resource.checksum
+        result = _sync_case(folder, [asset])
+        assert not result.short_circuited
+        assert asset.downloaded_versions == ["original", "original"]
+        assert result.downloaded_count == 0
+        with SQLitePhotoSyncState(path) as state:
+            assert next(state.iter_resources()).file_checksum == resource.checksum
+        _sync_case(folder, [asset], "next", keep_icloud_recent_days=0)
+        assert asset.deleted
+        assert len(asset.downloaded_versions) == 2
+
+
+@pytest.mark.parametrize(
+    ("filename", "expected"),
+    [
+        ("CON.jpg", "_CON.jpg"),
+        ("prn.tar.jpg", "_prn.tar.jpg"),
+        ("AUX", "_AUX"),
+        ("NUL .jpeg", "_NUL .jpeg"),
+        ("Com1.JPG", "_Com1.JPG"),
+        ("lpt9.mov", "_lpt9.mov"),
+        ("COM¹.jpg", "_COM¹.jpg"),
+        ("LPT²", "_LPT²"),
+        ("CONIN$.jpg", "_CONIN$.jpg"),
+        ("CONOUT$", "_CONOUT$"),
+        ("com0.jpg", "com0.jpg"),
+        ("hello?.jpg", "hello-.jpg"),
+        ('a<>:"|?*b.jpg', "a-b.jpg"),
+        ("control\x01.jpg", "control-.jpg"),
+        ("name.jpg.  ", "name.jpg"),
+        ("  ...  ", "photo"),
+        ("holiday..jpg", "holiday..jpg"),
+        ("café.JPG", "café.JPG"),
+    ],
+)
+def test_portable_photo_filename(filename: str, expected: str) -> None:
+    """Sanitize generated paths without changing the original asset name."""
+    with _review_temp() as folder:
+        asset = DummyAsset("a", filename)
+        result = _sync_case(folder, [asset], dry_run=True)
+        assert result.items[0].path == expected
+        assert asset.filename == filename
+
+
+def test_portable_filename_collisions_and_rerun() -> None:
+    """Sanitized aliases get unique filenames that remain stable on rerun."""
+    with _review_temp() as folder:
+        assets = [
+            DummyAsset("first", "CON.jpg"),
+            DummyAsset("second", "_CON.jpg"),
+            DummyAsset("third", "con.jpg"),
+            DummyAsset("fourth", "photo.jpg... "),
+            DummyAsset("fifth", "photo.jpg"),
+        ]
+        options = {"folder_structure": "AUX./LPT1/2026."}
+        preview = _sync_case(folder, assets, dry_run=True, **options)
+        result = _sync_case(folder, assets, **options)
+        paths = [item.path for item in result.items]
+        assert paths == [item.path for item in preview.items]
+        assert len({path.casefold() for path in paths}) == len(assets)
+        assert all(path.startswith("_AUX/_LPT1/2026/") for path in paths)
+        assert result.downloaded_count == len(assets)
+        for asset, path in zip(assets, paths, strict=True):
+            assert (folder / path).read_bytes() == f"{asset.id}:original".encode()
+        assert _sync_case(folder, assets, "2", **options).downloaded_count == 0
+
+
+@pytest.mark.parametrize(
+    "relative_path",
+    ["CON.jpg", "photo.jpg.", "folder /photo.jpg", "a:stream", "folder\\photo.jpg"],
+)
+def test_non_portable_legacy_sync_path_refused(relative_path: str) -> None:
+    """Never resolve legacy Windows aliases as local files or alternate streams."""
+    with (
+        _review_temp() as folder,
+        pytest.raises(PhotosServiceException, match="non-portable"),
+    ):
+        sync_module._safe_target_path(folder, relative_path)
+
+
+def test_portable_live_photo_pair_and_sidecar() -> None:
+    """The still and companion use the same cleaned stem."""
+    with _review_temp() as folder:
+        asset = _live_sync_asset()
+        asset.resources["original"].filename = "NUL.jpg"
+        asset.resources["original_video"].filename = "NUL.mov"
+        result = _sync_case(folder, [asset], xmp_sidecar=True)
+        assert result.downloaded_count == 2
+        assert (folder / "_NUL.jpg").is_file()
+        assert (folder / "_NUL.mov").is_file()
+        assert (folder / "_NUL.jpg.xmp").is_file()

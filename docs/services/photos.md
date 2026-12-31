@@ -225,6 +225,33 @@ one additional file's worth of disk space. Remove stale partials while no
 transfer is active. Abrupt termination may leave temporary files. JPEG
 EXIF rewriting can still load a full image into memory.
 
+### Adopt an existing mirror
+
+Use the original destination and folder structure. By default, adoption only
+reports candidates and never writes a manifest or media.
+
+```bash
+icloud photos adopt --directory ./mirror --library root
+icloud photos adopt --directory ./mirror --library root --apply
+```
+
+Use the exact library key for a Shared Library. Adoption requires a fully
+indexed, identified library with a verified zone owner. It checks the complete
+inventory and compares the SHA-256 digest and length of each existing original
+or Live Photo companion with a fresh download. One verification transfer is
+necessary because CloudKit fingerprints are revision metadata, not established
+content hashes. Missing or modified files, ambiguous names, linked files and
+existing claims are never adopted or overwritten. Files are assessed separately;
+ordinary sync can later retrieve missing components.
+
+With `--apply`, verified files are recorded as protected archive entries.
+Subsequent ordinary sync can reuse them without rewriting or transferring the
+same verified revision. Adoption grants no automatic local deletion or recovery
+authority, does not move files, and does not advance the completed sync cursor.
+Run normal sync afterwards to establish a complete baseline. XMP sidecars,
+edited files, alternative renditions and arbitrary suffixed filenames are
+not matched. Existing manifests must belong to the same account.
+
 ### Safe sync and retention
 
 Sync requires a unique live zone for the requested owner. Duplicate matching

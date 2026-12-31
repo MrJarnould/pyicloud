@@ -62,6 +62,7 @@ from pyicloud.services.notes.models.write import (
 )
 from pyicloud.services.notes.service import NoteLockedError, NoteNotFound
 from pyicloud.services.photos import (
+    AdoptionItem,
     PhotosServiceException,
     PhotoSyncOptions,
     PhotoSyncResult,
@@ -7695,3 +7696,24 @@ def test_photos_shared_cleanup_cli() -> None:
         restored = _runner().invoke(app, [*offline, "--restore", token])
         assert json.loads(restored.stdout)[0]["status"] == "restored"
         assert _runner().invoke(app, [*offline, "--restore", token]).exit_code != 0
+
+
+def test_photos_adopt_cli() -> None:
+    """Preview and apply are distinct operations, with readable errors."""
+    with (
+        _review_temp() as folder,
+        patch(
+            "pyicloud.cli.commands.photos.adopt_photo_mirror",
+            return_value=[SimpleNamespace(path="photo.jpg", status="verified")],
+        ) as adopt,
+    ):
+        api = FakeAPI()
+        command = ("photos", "adopt", "--directory", str(folder))
+        assert "verified" in _invoke(api, *command).stdout
+        assert adopt.call_args.kwargs == {"apply": False}
+        adopt.return_value = [AdoptionItem("a", "original", "photo.jpg", "adopted")]
+        result = _invoke(api, *command, "--apply", output_format="json")
+        assert json.loads(result.stdout)[0]["status"] == "adopted"
+        assert adopt.call_args.kwargs == {"apply": True}
+        adopt.side_effect = PhotosServiceException("Incomplete inventory")
+        assert _invoke(api, *command).exit_code != 0

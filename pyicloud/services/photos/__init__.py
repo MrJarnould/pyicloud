@@ -10,6 +10,7 @@ Library album and mixed-view coverage remains deferred.
 
 from __future__ import annotations
 
+from .adoption import AdoptionItem, adopt_photo_mirror
 from .constants import (
     PRIMARY_ZONE,
     UPLOAD_HYDRATION_INTERVAL,
@@ -72,6 +73,7 @@ __all__ = [
     "PRIMARY_ZONE",
     "UPLOAD_HYDRATION_INTERVAL",
     "UPLOAD_HYDRATION_TIMEOUT",
+    "AdoptionItem",
     "AlbumContainer",
     "AlbumTypeEnum",
     "BasePhotoAlbum",
@@ -108,6 +110,7 @@ __all__ = [
     "SmartAlbumSpec",
     "SmartPhotoAlbum",
     "SyncedPhotoResource",
+    "adopt_photo_mirror",
     "create_photo_sync_state",
     "record_change_tag",
     "run_photo_sync",
