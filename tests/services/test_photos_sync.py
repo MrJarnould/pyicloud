@@ -59,6 +59,16 @@ MINIMAL_JPEG = base64.b64decode(
 )
 
 
+def _stream_data(
+    key: str | bytes = "original", *, resume_dir: Path | None = None
+) -> Generator[bytes]:
+    """Mock a complete resource transfer in two chunks."""
+    del resume_dir
+    payload = key if isinstance(key, bytes) else b"data"
+    yield payload[:2]
+    yield payload[2:]
+
+
 class DummyAlbumContainer(list["DummyAlbum"]):
     """Album container fixture for sync tests."""
 
@@ -1562,7 +1572,7 @@ def test_missing_capture_date_does_not_authorize_retention() -> None:
         )
         assert asset.asset_date.timestamp() == 0
         with (
-            patch.object(asset, "download", return_value=b"data"),
+            patch.object(asset, "download_stream", side_effect=_stream_data),
             patch.object(asset, "delete", return_value=True) as delete,
         ):
             result = _sync_case(destination, [asset], keep_icloud_recent_days=365)
@@ -1921,7 +1931,7 @@ def test_compound_fingerprint_blocks_remote_retention(field: str) -> None:
         asset = PhotoAsset(cast(PhotosService, None), master, raw)
         assert asset.has_unarchived_components
         with (
-            patch.object(asset, "download", return_value=b"data"),
+            patch.object(asset, "download_stream", side_effect=_stream_data),
             patch.object(asset, "delete") as delete,
         ):
             _sync_case(destination, [asset], keep_icloud_recent_days=0)
@@ -1961,7 +1971,11 @@ def test_live_companion_without_file_type_is_archived() -> None:
         assert asset.is_live_photo
         assert asset.resources["original_video"].filename.endswith(".MOV")
         with (
-            patch.object(asset, "download", side_effect=[b"data", b"video"]),
+            patch.object(
+                asset,
+                "download_stream",
+                side_effect=[_stream_data(), _stream_data(b"video")],
+            ),
             patch.object(asset, "delete", return_value=True) as delete,
         ):
             result = _sync_case(destination, [asset], keep_icloud_recent_days=0)
@@ -2262,7 +2276,7 @@ def test_ambiguous_primary_media_type_with_companion_is_not_deleted() -> None:
         asset = PhotoAsset(cast(PhotosService, None), master, raw)
         assert asset.has_live_photo_components
         with (
-            patch.object(asset, "download", return_value=b"data"),
+            patch.object(asset, "download_stream", side_effect=_stream_data),
             patch.object(asset, "delete") as delete,
         ):
             _sync_case(destination, [asset], keep_icloud_recent_days=0)
@@ -2476,3 +2490,29 @@ def test_until_found_respects_skipped_video() -> None:
         _sync_case(folder, [live, later], skip_videos=True, until_found=1)
         assert live.downloaded_versions == ["original"]
         assert not later.downloaded_versions
+
+
+def test_stream_failure_cannot_publish_or_delete() -> None:
+    """An interrupted stream leaves neither an archive claim nor a final file."""
+
+    class StreamingAsset(DummyAsset):
+        """Asset with interrupted transfer."""
+
+        def download_stream(
+            self, version: str, *, resume_dir: Path
+        ) -> Generator[bytes]:
+            """Yield only the prefix."""
+            assert version == "original"
+            assert resume_dir.name == "partials"
+            yield b"abc"
+            raise PhotosServiceException("interrupted")
+
+    with _review_temp() as folder:
+        asset = StreamingAsset("a", "a.jpg")
+        with pytest.raises(PhotosServiceException, match="interrupted"):
+            _sync_case(folder, [asset], resume=True, keep_icloud_recent_days=0)
+        assert not asset.deleted
+        assert not (folder / "a.jpg").exists()
+        assert not list(folder.glob(".pyicloud-sync-*"))
+        result = _sync_case(folder, [DummyAsset("a", "a.jpg")])
+        assert result.downloaded_count == 1

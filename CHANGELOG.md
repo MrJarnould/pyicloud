@@ -8,6 +8,10 @@ Releases from `2.0.0b6` up to `2.7.0` follow [Semantic Versioning](https://semve
 
 ## [Unreleased]
 
+### Added
+
+- Stream Photos resources and resume interrupted sync and watch downloads with `--resume`.
+
 ### Changed
 
 - `icloud drive download` preserves existing local files by default. Use

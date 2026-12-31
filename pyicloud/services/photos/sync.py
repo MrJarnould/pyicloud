@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterable, Iterator, Sized
-from contextlib import nullcontext
+from collections.abc import Callable, Generator, Iterable, Iterator, Sized
+from contextlib import closing, nullcontext
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 import errno
@@ -68,6 +68,7 @@ class PhotoSyncOptions:
     only_print_filenames: bool = False
     dry_run: bool = False
     auto_delete: bool = False
+    resume: bool = False
 
     def normalized_albums(self) -> tuple[str, ...]:
         """Return a stable album selection tuple."""
@@ -391,7 +392,7 @@ def run_photo_sync(  # noqa: S3776
                     asset_ready_for_delete = False
                     sync_complete = False
                     continue
-                data = None
+                data: bytes | Generator[bytes] | None = None
                 claimant = _claimant(scope, asset.id, resource_key)
                 current = (
                     manifest is not None
@@ -408,8 +409,8 @@ def run_photo_sync(  # noqa: S3776
                     and not manifest.checksum
                     and not preview
                 ):
-                    data = asset.download(version=resource_key)
-                    if not _valid_download(data, resource):
+                    data = _download_source(asset, resource_key, options)
+                    if data is None or not _valid_download(data, resource):
                         _record_skip(
                             result,
                             asset.id,
@@ -420,7 +421,13 @@ def run_photo_sync(  # noqa: S3776
                         sync_complete = False
                         asset_ready_for_delete = False
                         continue
-                    current = hashlib.sha256(data).hexdigest() == (
+                    if isinstance(data, bytes):
+                        revision = hashlib.sha256(data).hexdigest()
+                    else:
+                        # An unversioned change needs a fresh transfer for publication.
+                        revision = _stream_digest(data)
+                        data = None
+                    current = revision == (
                         manifest.source_digest
                         or (manifest.local_digest if not manifest.edited else None)
                     )
@@ -491,8 +498,8 @@ def run_photo_sync(  # noqa: S3776
                     continue
 
                 if data is None:
-                    data = asset.download(version=resource_key)
-                if not _valid_download(data, resource):
+                    data = _download_source(asset, resource_key, options)
+                if data is None or not _valid_download(data, resource):
                     sync_complete = False
                     asset_ready_for_delete = False
                     result.items.append(
@@ -509,7 +516,7 @@ def run_photo_sync(  # noqa: S3776
                     result.skipped_count += 1
                     continue
                 try:
-                    digest, edited, identity = _atomic_write_bytes(
+                    digest, edited, identity, source_digest = _atomic_write_bytes(
                         target_path,
                         data,
                         exif_date=_asset_datetime(asset, "asset_date")
@@ -542,7 +549,7 @@ def run_photo_sync(  # noqa: S3776
                     edited=edited or options.set_exif_datetime,
                 )
                 entry.file_identity = identity
-                entry.source_digest = hashlib.sha256(data).hexdigest()
+                entry.source_digest = source_digest
                 _store_claim(registry, claimant, entry)
                 state.upsert_resource(entry)
                 confirmed.append(entry)
@@ -1030,9 +1037,32 @@ def _verified_file(path: Path, entry: SyncedPhotoResource) -> bool:
         return False
 
 
+def _download_source(
+    asset: Any, key: str, options: PhotoSyncOptions
+) -> bytes | Generator[bytes] | None:
+    if callable(getattr(type(asset), "download_stream", None)):
+        directory = (
+            options.directory / SYNC_STATE_DIRECTORY / "partials"
+            if options.resume
+            else None
+        )
+        return cast(Generator[bytes], asset.download_stream(key, resume_dir=directory))
+    return cast(bytes | None, asset.download(version=key))
+
+
+def _stream_digest(chunks: Generator[bytes], handle: Any = None) -> str:
+    digest = hashlib.sha256()
+    with closing(chunks):
+        for chunk in chunks:
+            if handle is not None and handle.write(chunk) != len(chunk):
+                raise OSError("Incomplete Photos staging write.")
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
 def _atomic_write_bytes(
-    path: Path, data: bytes, *, exif_date: datetime | None = None
-) -> tuple[str, bool, str]:
+    path: Path, data: bytes | Generator[bytes], *, exif_date: datetime | None = None
+) -> tuple[str, bool, str, str]:
     """Stage bytes and optional metadata, then publish without overwriting."""
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, temp_path = tempfile.mkstemp(
@@ -1040,7 +1070,11 @@ def _atomic_write_bytes(
     )
     try:
         with os.fdopen(fd, "wb") as handle:
-            handle.write(data)
+            if isinstance(data, bytes):
+                handle.write(data)
+                source_digest = hashlib.sha256(data).hexdigest()
+            else:
+                source_digest = _stream_digest(data, handle)
             handle.flush()
             os.fsync(handle.fileno())
         staged = Path(temp_path)
@@ -1054,7 +1088,7 @@ def _atomic_write_bytes(
                 digest.update(chunk)
             os.fsync(handle.fileno())
             final_digest = digest.hexdigest()
-            edited = final_digest != hashlib.sha256(data).hexdigest()
+            edited = final_digest != source_digest
             if edited and exif_date is None:
                 raise OSError("Staged photo differs from downloaded bytes")
             try:
@@ -1069,7 +1103,7 @@ def _atomic_write_bytes(
             # destination path that another writer might already have replaced.
             os.unlink(temp_path)
             identity = _stat_identity(os.fstat(handle.fileno()))
-        return final_digest, edited, identity
+        return final_digest, edited, identity, source_digest
     finally:
         if os.path.exists(temp_path):
             os.unlink(temp_path)
@@ -1196,7 +1230,11 @@ def _record_skip(
     result.skipped_count += 1
 
 
-def _valid_download(data: bytes | None, resource: PhotoResource) -> bool:
+def _valid_download(
+    data: bytes | Generator[bytes] | None, resource: PhotoResource
+) -> bool:
+    if isinstance(data, Iterator):
+        return True
     return bool(data) and (resource.size is None or len(data or b"") == resource.size)
 
 

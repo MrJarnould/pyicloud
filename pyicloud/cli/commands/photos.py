@@ -200,6 +200,7 @@ def _build_photo_sync_options(
     only_print_filenames: bool,
     dry_run: bool,
     auto_delete: bool,
+    resume: bool = False,
 ) -> PhotoSyncOptions:
     """Build one canonical sync options object for sync-style commands."""
 
@@ -222,6 +223,7 @@ def _build_photo_sync_options(
         only_print_filenames=only_print_filenames,
         dry_run=dry_run,
         auto_delete=auto_delete,
+        resume=resume,
     )
 
 
@@ -992,6 +994,9 @@ def photos_sync(
         "--dry-run",
         help="Preview sync actions without writing files or state.",
     ),
+    resume: bool = typer.Option(
+        False, "--resume", help="Keep verified partial Photos downloads for retry."
+    ),
     auto_delete: bool = typer.Option(
         False,
         "--auto-delete",
@@ -1028,6 +1033,7 @@ def photos_sync(
         only_print_filenames=only_print_filenames,
         dry_run=dry_run,
         auto_delete=auto_delete,
+        resume=resume,
     )
     try:
         validate_photo_sync_options(options)
@@ -1169,6 +1175,9 @@ def photos_watch(  # noqa: S3776
         "--dry-run",
         help="Preview sync actions without writing files or state.",
     ),
+    resume: bool = typer.Option(
+        False, "--resume", help="Keep verified partial Photos downloads for retry."
+    ),
     auto_delete: bool = typer.Option(
         False,
         "--auto-delete",
@@ -1218,6 +1227,7 @@ def photos_watch(  # noqa: S3776
         only_print_filenames=only_print_filenames,
         dry_run=dry_run,
         auto_delete=auto_delete,
+        resume=resume,
     )
     try:
         validate_photo_sync_options(options)

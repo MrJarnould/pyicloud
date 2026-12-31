@@ -12,6 +12,7 @@ from datetime import date, datetime, timedelta, timezone
 from datetime import time as dt_time
 import logging
 import os
+from pathlib import Path
 import time
 from typing import TYPE_CHECKING, Any, cast
 from unittest.mock import Mock
@@ -43,6 +44,7 @@ from pyicloud.exceptions import (
 from pyicloud.services.base import BaseService
 from pyicloud.session import PyiCloudSession
 
+from . import _transfer
 from .client import PhotosCloudKitClient
 from .constants import (
     PRIMARY_ZONE,
@@ -2995,6 +2997,40 @@ class PhotoAsset:
         """Return the download URL for the given version."""
         resource = self.resources.get(version)
         return resource.url if resource else None
+
+    def download_stream(
+        self, version: str = "original", *, resume_dir: Path | None = None
+    ) -> Generator[bytes]:
+        """Yield a complete rendition from byte zero. Close if stopping early."""
+        resource = self.resources.get(version)
+        if resource is None or not resource.url:
+            raise PhotosServiceException("No data for the requested Photos version.")
+        library = self._library
+        for attempt in range(2):
+            path = _transfer.checkpoint(
+                resume_dir,
+                resource,
+                account=self._service.params.get("dsid"),
+                zone=library.zone_id if library else None,
+                scope=library.scope if library else "",
+                asset=self.asset_id,
+                master=self.master_id,
+            )
+            try:
+                yield from _transfer.stream(self._service.session, resource, path)
+                return
+            except PhotosApiError as exc:
+                if (
+                    attempt
+                    or exc.status != HTTP_GONE
+                    or not isinstance(library, PhotoLibrary)
+                ):
+                    raise
+                if not self._refresh_download_url(version, resource.url or "", library):
+                    raise PhotosApiError(
+                        "Cannot refresh expired Photos rendition.", status=HTTP_GONE
+                    ) from None
+                resource = self.resources[version]
 
     def download(self, version: str = "original", **kwargs: Any) -> bytes | None:
         """Download the asset's bytes for the given version."""

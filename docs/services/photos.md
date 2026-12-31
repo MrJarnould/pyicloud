@@ -116,6 +116,25 @@ originals or adjustment sidecars indicated by the master record. The
 `recorded_asset_date` and `recorded_added_date` properties return `None` when
 their timestamps are unavailable.
 
+### Streaming and recovery
+
+Use `photo.download_stream("original", resume_dir=private_cache_path)` to
+iterate over the complete file in 64 KiB chunks. Use `contextlib.closing` if
+stopping early. Publish only after iteration finishes successfully. The
+existing `download()` method still returns bytes.
+
+Sync and watch stream modern Photos resources by default. Add `--resume`
+to retain interrupted transfers under `.pyicloud-state/partials` and rerun
+with the same flag. Resume requires matching account, library, asset,
+rendition, size and CloudKit checksum bound to the CDN route. Partial data
+is checked locally before reuse. An ignored range starts again at zero.
+Incomplete responses never publish the staging file.
+
+Use a trusted private directory. Cached media is unencrypted and may take
+one additional file's worth of disk space. Remove stale partials while no
+transfer is active. Abrupt termination may leave temporary files. JPEG
+EXIF rewriting can still load a full image into memory.
+
 ### Safe sync and retention
 
 Both deletion options are off by default. Keep them off for an independent
