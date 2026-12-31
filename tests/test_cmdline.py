@@ -333,6 +333,7 @@ class FakePhotoLibrary:
     ) -> None:
         self.key = key
         self.scope = scope
+        self.database_scope = "private"
         self.zone_id = {"zoneName": zone_name} if zone_name else None
         self.current_sync_token = sync_cursor
         self.indexing_state = "FINISHED"

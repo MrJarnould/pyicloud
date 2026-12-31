@@ -351,7 +351,6 @@ def run_photo_sync(  # noqa: S3776
     registry_backend = create_photo_sync_state(
         registry_path, ephemeral=preview and not registry_path.exists(), preview=preview
     )
-    scope = json.dumps([str(options.state_path().resolve()), owner])
     with (
         nullcontext() if preview else lock_photo_destination(options.directory),
         state_backend as state,
@@ -360,6 +359,7 @@ def run_photo_sync(  # noqa: S3776
         if not state.bind_owner(owner):
             raise PhotosServiceException("Photo sync state belongs to another account.")
         selected_library = _resolve_library(service, options.library)
+        scope = _claim_scope(options, owner, selected_library)
         current_cursor = _sync_cursor(selected_library, service)
         result.sync_cursor = current_cursor
         sync_complete = True
@@ -1445,6 +1445,17 @@ def _try_local_metadata(
 def _path_key(relative_path: str) -> str:
     """Conservatively reserve case and Unicode aliases on every filesystem."""
     return unicodedata.normalize("NFC", relative_path).casefold()
+
+
+def _claim_scope(options: PhotoSyncOptions, owner: str | None, library: Any) -> str:
+    """Bind new shared file claims to the database and full observed zone."""
+    parts: list[Any] = [str(options.state_path().resolve()), owner]
+    if getattr(library, "scope", None) == "shared-library":
+        parts.extend([
+            getattr(library, "database_scope", None),
+            getattr(library, "zone_id", None),
+        ])
+    return json.dumps(parts, sort_keys=True)
 
 
 def _claimant(scope: str, asset_id: str, resource_key: str) -> str:

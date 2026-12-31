@@ -47,7 +47,8 @@ def mirror(folder: Path, *, live: bool = False) -> tuple[Any, PhotoSyncOptions, 
     album.count = 1
     library = SimpleNamespace(
         scope="shared-library",
-        zone_id={"zoneName": "SharedSync-test"},
+        zone_id={"zoneName": "SharedSync-test", "ownerRecordName": "owner"},
+        database_scope="shared",
         indexing_state="FINISHED",
         all=album,
         sync_cursor=Mock(return_value="stable"),
@@ -188,3 +189,44 @@ def test_untrusted_recovery_state() -> None:
         root.symlink_to(root.with_name("old"))
         with pytest.raises(PhotosServiceException, match="redirected"):
             inspect_recovery(folder)
+
+
+@pytest.mark.parametrize("change", ["owner", "type", "database", "legacy"])
+def test_shared_claim_requires_original_zone(change: str) -> None:
+    """Even matching local bytes and account cannot authorize another zone."""
+    with _review_temp() as folder:
+        service, options, library = mirror(folder)
+        if change == "owner":
+            library.zone_id["ownerRecordName"] = "other"
+        elif change == "type":
+            library.zone_id["zoneType"] = "other"
+        elif change == "database":
+            library.database_scope = "private"
+        else:
+            with SQLitePhotoSyncState(
+                folder / ".pyicloud-state" / "paths.sqlite3"
+            ) as registry:
+                registry.conn.execute("UPDATE synced_resources SET checksum = 'legacy'")
+                registry.conn.commit()
+        assert shared_cleanup(service, options, move=True)[0].status == "protected"
+        assert (folder / "photo.jpg").is_file()
+        assert not inspect_recovery(folder)
+
+
+def test_refuse_unknown_shared_owner() -> None:
+    """An incomplete shared zone or a changed binding cannot authorize moves."""
+    with _review_temp() as folder:
+        service, options, library = mirror(folder)
+        library.zone_id.pop("ownerRecordName")
+        with pytest.raises(PhotosServiceException, match="indexed"):
+            shared_cleanup(service, options, move=True)
+        library.zone_id["ownerRecordName"] = "owner"
+
+        def changed(_: str) -> bool:
+            library.zone_id["ownerRecordName"] = "other"
+            return True
+
+        library.confirms_asset_removed.side_effect = changed
+        with pytest.raises(PhotosServiceException, match="identity"):
+            shared_cleanup(service, options, move=True)
+        assert (folder / "photo.jpg").is_file()

@@ -142,6 +142,11 @@ icloud photos recovery --directory ./mirror
 icloud photos recovery --directory ./mirror --restore "$RECOVERY_ID"
 ```
 
+Recovery checks the account, CloudKit database and complete zone identity
+recorded in each file claim. A shared database requires a known zone owner.
+Older claims without this binding stay protected. To establish a new mirror,
+sync into an empty destination and keep the old files until verified.
+
 Moving requires two matching complete inventories in the same run and a
 stable library token. Each eligible file moves into a private directory under
 `.pyicloud-state/recovery` on the same filesystem. Files remain there until

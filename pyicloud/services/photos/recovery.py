@@ -21,6 +21,7 @@ from .state import (
 )
 from .sync import (
     PhotoSyncOptions,
+    _claim_scope,
     _claimant,
     _file_identity,
     _owned_verified,
@@ -151,16 +152,20 @@ def shared_cleanup(
             "An identified account and existing mirror are required."
         )
     library = _resolve_library(service, options.library)
-    zone = (getattr(library, "zone_id", None) or {}).get("zoneName")
+    zone_id = getattr(library, "zone_id", None) or {}
+    zone = zone_id.get("zoneName")
+    database = getattr(library, "database_scope", None)
     if (
         getattr(library, "scope", None) != "shared-library"
         or not zone
+        or database not in ("private", "shared")
+        or (database == "shared" and not zone_id.get("ownerRecordName"))
         or options.library != f"shared:{zone}"
         or library.indexing_state != "FINISHED"
     ):
         raise PhotosServiceException("Select an indexed Shared Library.")
     owner = hashlib.sha256(str(account).encode()).hexdigest()
-    scope = json.dumps([str(manifest.resolve()), owner])
+    scope = _claim_scope(options, owner, library)
     results = []
     with (
         lock_photo_destination(options.directory) if move else nullcontext(),
@@ -173,6 +178,10 @@ def shared_cleanup(
             )
         entries = list(state.iter_resources())
         missing = _removed(library, entries, move)
+        if _claim_scope(options, owner, library) != scope:
+            raise PhotosServiceException(
+                "Shared Library identity changed during inspection."
+            )
         for entry in entries:
             if entry.asset_id not in missing:
                 continue

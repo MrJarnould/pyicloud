@@ -474,6 +474,17 @@ class BasePhotoLibrary(ABC):
         return cast(str | None, state)
 
     @property
+    def database_scope(self) -> str | None:
+        """Return the CloudKit database used to discover this library."""
+        if self._client is None:
+            return None
+        if self._client is getattr(self.service, "_shared_client", None):
+            return "shared"
+        if self._client is getattr(self.service, "_private_client", None):
+            return "private"
+        return None
+
+    @property
     def indexing_state(self) -> str | None:
         """Return the indexing state of the library."""
         return self._indexing_state

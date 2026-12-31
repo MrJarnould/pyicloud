@@ -1382,3 +1382,16 @@ def test_confirm_removed_requires_explicit_deletion() -> None:
         assert not library.confirms_asset_removed("different")
     client.lookup.return_value = CKLookupResponse(records=[])
     assert not library.confirms_asset_removed("a")
+
+
+def test_library_database_scope() -> None:
+    """Only the discovering client's identity establishes the database."""
+    client = MagicMock()
+    library = _raw_library(client=client)
+    assert library.database_scope is None
+    assert _raw_library().database_scope is None
+    library.service._shared_client = client
+    assert library.database_scope == "shared"
+    library.service._shared_client = None
+    library.service._private_client = client
+    assert library.database_scope == "private"
