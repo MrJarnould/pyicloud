@@ -57,6 +57,7 @@ from pyicloud.services.photos.materialize import (
     _read_uint32,
     _render_xmp_xml,
     _tiff_byte_order,
+    _xmp_bytes,
     apply_align_raw_policy,
     build_xmp_metadata,
     resource_is_raw,
@@ -977,3 +978,41 @@ def test_ifd0_datetime_with_unparseable_exif_ifd_is_preserved() -> None:
     set_exif_datetime_if_missing(cast(Path, path), TAKEN_AT)
     set_exif_datetime_if_missing(cast(Path, path), TAKEN_AT, strict=True)
     path.write_bytes.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("date", "offset"),
+    [
+        (True, 0),
+        (10**20, 0),
+        (-(10**20), 0),
+        (float("nan"), 0),
+        (0, float("inf")),
+        (0, 86400),
+    ],
+)
+def test_unrepresentable_xmp_date(date: float, offset: float) -> None:
+    """An unusable date or offset must not prevent the rest of the export."""
+    record = _raw_record(
+        assetDate=date, timeZoneOffset=offset, captionEnc=_b64(b"title")
+    )
+    metadata = build_xmp_metadata(record)
+    assert metadata is not None
+    assert metadata.create_date is None
+    assert b"title" in _xmp_bytes(metadata)
+
+
+def test_xmp_repairs_only_invalid_xml_text() -> None:
+    """Keep legitimate whitespace, punctuation and supplementary characters."""
+    metadata = PhotoXmpMetadata(
+        toolkit="test",
+        title="a\x00b\t&<\n\U0001f30d",
+        description="c\ufffed",
+        keywords=["e\x0bf", "g\ud800h"],
+    )
+    root = ElementTree.fromstring(_xmp_bytes(metadata))
+    values = list(root.itertext())
+    assert "a\ufffdb\t&<\n\U0001f30d" in values
+    assert "c\ufffdd" in values
+    assert "e\ufffdf" in values
+    assert "g\ufffdh" in values

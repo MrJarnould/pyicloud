@@ -148,6 +148,11 @@ backup. Do not combine `--auto-delete` with `--keep-icloud-recent-days`.
   interruption or competing writer prevents restoration, look for
   `.pyicloud-quarantine-*` files in the original directory before retrying.
   Do not delete these files without checking their contents.
+- JPEG XL, GIF, WebP, TIFF and AVIF files count as images even with
+  `--skip-videos`. Known movie types take precedence over filename extensions.
+- XMP export replaces characters forbidden in XML with U+FFFD and omits
+  capture dates that cannot be represented. Either repair blocks remote
+  deletion when sidecars are requested.
 - Existing files are never replaced during sync. Modified or conflicting
   files are preserved and new copies receive alternate names. Existing XMP
   sidecars are also preserved. With `--xmp-sidecar`, remote retention requires

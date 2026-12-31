@@ -1382,3 +1382,32 @@ def test_confirm_removed_requires_explicit_deletion() -> None:
         assert not library.confirms_asset_removed("different")
     client.lookup.return_value = CKLookupResponse(records=[])
     assert not library.confirms_asset_removed("a")
+
+
+@pytest.mark.parametrize(
+    ("uti", "extension"),
+    [
+        ("public.jpeg-xl", "JXL"),
+        ("com.compuserve.gif", "GIF"),
+        ("org.webmproject.webp", "WEBP"),
+        ("public.webp", "WEBP"),
+        ("public.tiff", "TIFF"),
+        ("public.avif", "AVIF"),
+    ],
+)
+def test_still_image_types(uti: str, extension: str) -> None:
+    """Recognize each type even when the asset lacks a filename."""
+    for key in ("itemType", "resOriginalFileType"):
+        assert _asset({key: {"type": "STRING", "value": uti}}).item_type == "image"
+    assert PhotoAsset.FILE_TYPE_EXTENSIONS[uti] == f".{extension}"
+
+
+@pytest.mark.parametrize(
+    "extension", ["JXL", "gif", "WebP", "tiff", "TIF", "AVIF", "heif"]
+)
+def test_still_image_filename(extension: str) -> None:
+    """A known movie type takes priority over an image suffix."""
+    name = {"type": "STRING", "value": _b64(f"photo.{extension}")}
+    assert _asset({"filenameEnc": name}).item_type == "image"
+    movie = {"type": "STRING", "value": "public.mpeg-4"}
+    assert _asset({"filenameEnc": name, "itemType": movie}).item_type == "movie"

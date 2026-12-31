@@ -30,6 +30,7 @@
     "pyicloud/services/reminders/protobuf",
     "package-lock.json"
   ],
+  "ignoreRegExpList": ["/\\\\u[0-9a-fA-F]{4}/g"],
   "ignoreWords": ["scanne\u0301"],
   "import": [],
   "language": "en,en-GB,lorem",
@@ -321,6 +322,7 @@
     "webgetalbumslist",
     "webgetassetcount",
     "webgetassets",
+    "webmproject",
     "webprover",
     "webservice",
     "webservices",

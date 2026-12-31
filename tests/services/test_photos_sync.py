@@ -2311,16 +2311,24 @@ def test_retention_accepts_regenerated_xmp() -> None:
         assert asset.downloaded_versions == ["original"]
 
 
-def test_invalid_generated_xmp_blocks_retention() -> None:
-    """A byte match alone cannot validate a caption containing a control character."""
+@pytest.mark.parametrize(
+    "fields",
+    [
+        {"captionEnc": {"value": "YQFi"}},
+        {"assetDate": {"value": 10**20}},
+    ],
+)
+def test_invalid_generated_xmp_blocks_retention(fields: dict[str, Any]) -> None:
+    """A repaired export must never authorize remote deletion."""
     with _review_temp() as folder:
-        asset = DummyAsset(
-            "a", "a.jpg", asset_record={"fields": {"captionEnc": {"value": "YQFi"}}}
-        )
+        asset = DummyAsset("a", "a.jpg", asset_record={"fields": fields})
         result = _sync_case(
             folder, [asset], xmp_sidecar=True, keep_icloud_recent_days=0
         )
-        assert b"a\x01b" in (folder / "a.jpg.xmp").read_bytes()
+        xml = (folder / "a.jpg.xmp").read_text(encoding="utf-8")
+        if "captionEnc" in fields:
+            assert "a\ufffdb" in xml
+        assert "xmp:CreateDate" not in xml
         assert not asset.deleted
         assert any(item.reason == "unverified-xmp" for item in result.items)
 

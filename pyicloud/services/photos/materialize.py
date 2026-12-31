@@ -12,6 +12,7 @@ import logging
 import os
 from pathlib import Path
 import plistlib
+import re
 import secrets
 import stat
 import struct
@@ -154,7 +155,12 @@ def verified_xmp_sidecar(path: Path, asset_record: Any) -> bool:
         metadata = build_xmp_metadata(asset_record)
         if metadata is None:
             return False
-        expected = _xmp_bytes(metadata)
+        if (
+            metadata.create_date is None
+            and record_field_value(asset_record, "assetDate") is not None
+        ):
+            return False
+        expected = _xmp_bytes(metadata, require_lossless=True)
         # Serialization alone can leave invalid XML control characters.
         ElementTree.fromstring(expected)
         before = sidecar.lstat()
@@ -171,10 +177,18 @@ def verified_xmp_sidecar(path: Path, asset_record: Any) -> bool:
         return False
 
 
-def _xmp_bytes(metadata: PhotoXmpMetadata) -> bytes:
-    data: bytes = ElementTree.tostring(
-        _render_xmp_xml(metadata), encoding="utf-8", xml_declaration=True
-    )
+# XML 1.0 Char excludes controls other than tab, newline and carriage return.
+_INVALID_XML = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\ud800-\udfff\ufffe\uffff]")
+
+
+def _xmp_bytes(metadata: PhotoXmpMetadata, *, require_lossless: bool = False) -> bytes:
+    root = _render_xmp_xml(metadata)
+    for element in root.iter():
+        if element.text and _INVALID_XML.search(element.text):
+            if require_lossless:
+                raise ValueError("Invalid XML character in Photos metadata")
+            element.text = _INVALID_XML.sub("\ufffd", element.text)
+    data: bytes = ElementTree.tostring(root, encoding="utf-8", xml_declaration=True)
     return data
 
 
@@ -364,14 +378,17 @@ def _extract_create_date(asset_record: Any) -> datetime | None:
     asset_date = record_field_value(asset_record, "assetDate")
     if isinstance(asset_date, datetime):
         return asset_date
-    if not isinstance(asset_date, (int, float)):
+    if isinstance(asset_date, bool) or not isinstance(asset_date, (int, float)):
         return None
     offset = record_field_value(asset_record, "timeZoneOffset")
-    offset_seconds = int(offset) if isinstance(offset, (int, float)) else 0
-    return datetime.fromtimestamp(
-        asset_date / 1000.0,
-        tz=timezone(timedelta(seconds=offset_seconds)),
-    )
+    try:
+        offset_seconds = int(offset) if isinstance(offset, (int, float)) else 0
+        return datetime.fromtimestamp(
+            asset_date / 1000.0,
+            tz=timezone(timedelta(seconds=offset_seconds)),
+        )
+    except (OverflowError, OSError, ValueError):
+        return None
 
 
 def _extract_rating(asset_record: Any) -> int | None:

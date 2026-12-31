@@ -2744,6 +2744,12 @@ class PhotoAsset:
         "public.heif": "image",
         "public.jpeg": "image",
         "public.png": "image",
+        "public.jpeg-xl": "image",
+        "com.compuserve.gif": "image",
+        "org.webmproject.webp": "image",
+        "public.webp": "image",
+        "public.tiff": "image",
+        "public.avif": "image",
         "com.apple.quicktime-movie": "movie",
         "public.mpeg-4": "movie",
         "com.apple.m4v-video": "movie",
@@ -2766,6 +2772,12 @@ class PhotoAsset:
         "public.heif": ".HEIF",
         "public.jpeg": ".JPG",
         "public.png": ".PNG",
+        "public.jpeg-xl": ".JXL",
+        "com.compuserve.gif": ".GIF",
+        "org.webmproject.webp": ".WEBP",
+        "public.webp": ".WEBP",
+        "public.tiff": ".TIFF",
+        "public.avif": ".AVIF",
         "com.apple.quicktime-movie": ".MOV",
         "public.mpeg-4": ".MP4",
         "com.apple.m4v-video": ".M4V",
@@ -2915,7 +2927,19 @@ class PhotoAsset:
             return self.ITEM_TYPES[raw_type]
         if isinstance(raw_type, str) and "raw" in raw_type.lower():
             return "image"
-        if self.filename.lower().endswith((".heic", ".png", ".jpg", ".jpeg")):
+        if self.filename.lower().endswith((
+            ".heic",
+            ".heif",
+            ".png",
+            ".jpg",
+            ".jpeg",
+            ".jxl",
+            ".gif",
+            ".webp",
+            ".tif",
+            ".tiff",
+            ".avif",
+        )):
             return "image"
         if self.filename.lower().endswith((
             ".arw",
