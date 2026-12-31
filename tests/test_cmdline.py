@@ -7628,3 +7628,39 @@ def test_photos_reject_conflicting_deletion_policies(command: str) -> None:
     assert result.exit_code != 0
     assert "cannot be combined" in str(result.exception)
     resolve.assert_not_called()
+
+
+@pytest.mark.parametrize("command", ["sync", "watch"])
+def test_photos_selection_cli(command: str) -> None:
+    """Pass repeated globs, dates and routes through both command paths."""
+    extra = ["--iterations", "1"] if command == "watch" else []
+    result = _invoke(
+        FakeAPI(),
+        "photos",
+        command,
+        "--directory",
+        str(TEST_ROOT / "photos-select"),
+        "--dry-run",
+        "--include-filename",
+        "*.png",
+        "--include-filename",
+        "*.JPG",
+        "--exclude-filename",
+        "other*",
+        "--since",
+        "2026-02-28",
+        "--until",
+        "2026-03-02",
+        "--video-directory",
+        "Movies",
+        "--live-photo-directory",
+        "Live",
+        "--skip-screenshots",
+        *extra,
+        output_format="json",
+    )
+    assert result.exit_code == 0
+    payload = json.loads(result.stdout)
+    run = payload[0] if command == "watch" else payload
+    assert run["listed_count"] == 1
+    assert run["exported_count"] == 0

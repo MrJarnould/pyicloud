@@ -2516,3 +2516,194 @@ def test_stream_failure_cannot_publish_or_delete() -> None:
         assert not list(folder.glob(".pyicloud-sync-*"))
         result = _sync_case(folder, [DummyAsset("a", "a.jpg")])
         assert result.downloaded_count == 1
+
+
+def test_selection_routes_and_filters_whole_assets() -> None:
+    """Filter original names before routing both halves of a Live Photo."""
+    with _review_temp() as folder:
+        live = _live_sync_asset()
+        movie = DummyAsset("movie", "Film.MOV", item_type="movie")
+        screen = DummyAsset("screen", "Café.png")
+        assets = [live, movie, screen]
+        with patch.object(screen, "is_screenshot", True, create=True):
+            result = _sync_case(
+                folder,
+                assets,
+                video_directory="Films",
+                screenshot_directory="Screens",
+                live_photo_directory="Live/Video",
+                folder_structure="all",
+            )
+            assert {item.path for item in result.items} == {
+                "Films/all/Film.MOV",
+                "Screens/all/Café.png",
+                "all/live.jpg",
+                "Live/Video/all/live.mov",
+            }
+            preview = _sync_case(
+                folder,
+                assets,
+                include_filename=("*.JPG", "*.png"),
+                exclude_filename=("LIVE.*",),
+                dry_run=True,
+            )
+            assert [item.asset_id for item in preview.items] == ["screen"]
+            assert not _sync_case(
+                folder,
+                assets,
+                skip_screenshots=True,
+                include_filename=("*.png",),
+                dry_run=True,
+            ).items
+            assert [
+                item.asset_id
+                for item in _sync_case(
+                    folder, assets, videos_only=True, dry_run=True
+                ).items
+            ] == ["movie"]
+            assert (
+                _sync_case(
+                    folder, assets, include_filename=("cafe\u0301.*",), dry_run=True
+                ).listed_count
+                == 1
+            )
+
+
+def test_photo_capture_window_selection() -> None:
+    """Use inclusive lower and exclusive upper bounds with no added-date fallback."""
+    with _review_temp() as folder:
+        start = datetime(2026, 1, 1, tzinfo=timezone.utc)
+        end = start + timedelta(days=1)
+        missing = DummyAsset("missing", "missing.jpg")
+        missing.asset_date = None
+        assets = [
+            DummyAsset("first", "first.jpg", asset_date=start),
+            DummyAsset("last", "last.jpg", asset_date=end),
+            missing,
+        ]
+        result = _sync_case(folder, assets, since=start, until=end, dry_run=True)
+        assert [item.asset_id for item in result.items] == ["first", "missing"]
+        assert result.items[-1].reason == "unknown-capture-date"
+        with pytest.raises(PhotosServiceException):
+            _sync_case(folder, assets, since=end, until=start)
+
+
+@pytest.mark.parametrize(
+    "settings",
+    [
+        {"video_directory": "../other"},
+        {"screenshot_directory": "/absolute"},
+        {"live_photo_directory": ".PYICLOUD-STATE/other"},
+        {"videos_only": True, "skip_videos": True},
+        {"xmp_only": True, "resume": True},
+        {"xmp_only": True, "auto_delete": True},
+        {"exclude_filename": ("*.jpg",), "keep_icloud_recent_days": 1},
+    ],
+)
+def test_invalid_photo_selection(settings: dict[str, Any]) -> None:
+    """Reject unsafe routes and destructive or conflicting options before IO."""
+    with pytest.raises(PhotosServiceException):
+        _sync_case(TEST_BASE, [], **settings)
+
+
+def test_xmp_export_only_without_resources() -> None:
+    """Export one sidecar even without a media URL and preserve subsequent edits."""
+    with _review_temp() as folder:
+        asset = DummyAsset("photo", "photo.jpg", resources={})
+        target = folder / "photo.jpg.xmp"
+        assert (
+            _sync_case(folder, [asset], xmp_only=True, dry_run=True).listed_count == 1
+        )
+        assert not target.exists()
+        result = _sync_case(folder, [asset], xmp_only=True)
+        assert result.as_dict()["exported_count"] == 1
+        assert not result.downloaded_count and not asset.downloaded_versions
+        assert not (folder / "photo.jpg").exists()
+        with create_photo_sync_state(Path(result.state_path)) as state:
+            assert not list(state.iter_resources())
+        assert (
+            _sync_case(folder, [asset], xmp_only=True).items[0].reason
+            == "already-current"
+        )
+        target.write_bytes(b"edited")
+        duplicate = DummyAsset("other", "PHOTO.jpg")
+        result = _sync_case(folder, [asset, duplicate], xmp_only=True)
+        assert [item.reason for item in result.items] == [
+            "xmp-conflict",
+            "path-conflict",
+        ]
+        assert target.read_bytes() == b"edited"
+
+
+def test_xmp_missing_record_and_redirect() -> None:
+    """Do not publish empty sidecars or follow redirected destinations."""
+    with _review_temp() as folder:
+        asset = DummyAsset("empty", "empty.jpg", asset_record={"fields": {}})
+        assert (
+            _sync_case(folder, [asset], xmp_only=True).items[0].reason
+            == "missing-metadata"
+        )
+        (folder / "empty.jpg.xmp").symlink_to(folder / "other")
+        assert (
+            _sync_case(folder, [asset], xmp_only=True).items[0].reason
+            == "xmp-export-failed"
+        )
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"), [(3, True), ("3", False), (None, False)]
+)
+def test_photo_screenshot_subtype(value: Any, expected: bool) -> None:
+    """Only numeric screenshot subtypes count."""
+    record = CKRecord.model_validate({
+        "recordName": "a",
+        "recordType": "CPLAsset",
+        "fields": {},
+    })
+    asset = PhotoAsset(cast(PhotosService, None), record, record)
+    with patch.object(
+        asset, "_asset_record", {"fields": {"assetSubtypeV2": {"value": value}}}
+    ):
+        assert asset.is_screenshot is expected
+
+
+def test_xmp_invalid_xml_and_publication_race() -> None:
+    """Validate metadata before writing and verify after exclusive publication."""
+    with _review_temp() as folder:
+        asset = _live_sync_asset()
+        with patch.object(materialize_module, "_xmp_bytes", return_value=b"<bad>"):
+            assert (
+                _sync_case(folder, [asset], xmp_only=True).items[0].reason
+                == "missing-metadata"
+            )
+        with patch.object(sync_module, "write_xmp_sidecar"):
+            assert (
+                _sync_case(folder, [asset], xmp_only=True).items[0].reason
+                == "xmp-conflict"
+            )
+        assert not _sync_case(
+            folder, [asset], xmp_only=True, skip_live_photos=True
+        ).items
+        assert not asset.downloaded_versions
+        assert not (folder / "live.jpg.xmp").exists()
+
+
+def test_selection_identity() -> None:
+    """Equivalent patterns share state while new destinations stay isolated."""
+    with _review_temp() as folder:
+        original = PhotoSyncOptions(folder)
+        assert not original.selection_payload()
+        selected = PhotoSyncOptions(folder, include_filename=("*.JPG", "*.png"))
+        reordered = PhotoSyncOptions(
+            folder, include_filename=("*.png", "*.jpg", "*.jpg")
+        )
+        assert selected.target_key() == reordered.target_key()
+        assert (
+            len({
+                original.target_key(),
+                selected.target_key(),
+                PhotoSyncOptions(folder, xmp_only=True).target_key(),
+                PhotoSyncOptions(folder, video_directory="Films").target_key(),
+            })
+            == 4
+        )

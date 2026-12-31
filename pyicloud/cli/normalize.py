@@ -253,6 +253,7 @@ def normalize_photo_sync_result(result: Any) -> dict[str, Any]:
         "downloaded_count": getattr(result, "downloaded_count", 0),
         "skipped_count": getattr(result, "skipped_count", 0),
         "deleted_count": getattr(result, "deleted_count", 0),
+        "exported_count": getattr(result, "exported_count", 0),
         "listed_count": getattr(result, "listed_count", 0),
         "items": [
             normalize_photo_sync_item(item)

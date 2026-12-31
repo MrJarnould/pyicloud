@@ -116,6 +116,45 @@ originals or adjustment sidecars indicated by the master record. The
 `recorded_asset_date` and `recorded_added_date` properties return `None` when
 their timestamps are unavailable.
 
+### Select and route Photos exports
+
+Both `icloud photos sync` and `icloud photos watch` accept these options.
+
+```bash
+icloud photos sync --directory ./archive --since 2026-01-01 --until 2026-12-31 \
+  --include-filename 'IMG_*' --exclude-filename '*.PNG' \
+  --video-directory Movies --screenshot-directory Screens \
+  --live-photo-directory Live --dry-run
+icloud photos sync --directory ./metadata --xmp-only
+```
+
+Repeat either filename option to match any of its shell patterns. Exclusions
+win. Matching ignores case and normalizes Unicode on the original asset name,
+so a Live Photo stays together. Use `--skip-screenshots` to omit screenshots
+or `--videos-only` for standalone movies. Unknown subtypes count as ordinary
+assets. Capture bounds work as in `photos list`. Bare dates include the whole
+local day. An explicit end time is exclusive. Missing capture dates are skipped
+when filtering by date. The separate `--recent` limit uses time added.
+
+Routes are relative subdirectories under one destination, before the folder
+template. Only the motion component goes into the Live Photo directory.
+New selections and routes use separate sync state and rescan on each run.
+Existing files may cause suffixed filenames. Automatic deletion and remote
+retention are disabled for these options.
+
+Use a separate directory for `--xmp-only`. It writes one `filename.ext.xmp`
+per asset using the original name, even without a media URL. It never downloads
+media or records a completed media file. Check `exported_count` and skipped
+reasons for missing metadata, name collisions or changed sidecars. Existing
+sidecars are left intact. Preview with `--dry-run` or `--only-print-filenames`.
+Use original size and default RAW alignment without EXIF editing, resume or
+`--until-found`.
+
+In Python, pass the equivalent underscore names to `PhotoSyncOptions`, using
+tuples for `include_filename` and `exclude_filename`. SDK bounds are dates or
+datetimes with an inclusive `since` and exclusive `until`. Naive times are local.
+`PhotoAsset.is_screenshot` exposes the screenshot flag.
+
 ### Streaming and recovery
 
 Use `photo.download_stream("original", resume_dir=private_cache_path)` to

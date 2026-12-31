@@ -11,11 +11,11 @@ from typing import Any
 
 import pytest
 
+from pyicloud.services.photos._dates import _date_bound_utc
 from pyicloud.services.photos.constants import DirectionEnum, ListTypeEnum
 from pyicloud.services.photos.service import (
     BasePhotoAlbum,
     BasePhotoLibrary,
-    _date_bound_utc,
     _in_date_range,
 )
 

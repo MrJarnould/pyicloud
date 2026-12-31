@@ -200,6 +200,16 @@ def _build_photo_sync_options(
     only_print_filenames: bool,
     dry_run: bool,
     auto_delete: bool,
+    skip_screenshots: bool = False,
+    videos_only: bool = False,
+    include_filename: list[str] | None = None,
+    exclude_filename: list[str] | None = None,
+    since: str | None = None,
+    until: str | None = None,
+    video_directory: str = "",
+    screenshot_directory: str = "",
+    live_photo_directory: str = "",
+    xmp_only: bool = False,
     resume: bool = False,
 ) -> PhotoSyncOptions:
     """Build one canonical sync options object for sync-style commands."""
@@ -223,6 +233,16 @@ def _build_photo_sync_options(
         only_print_filenames=only_print_filenames,
         dry_run=dry_run,
         auto_delete=auto_delete,
+        skip_screenshots=skip_screenshots,
+        videos_only=videos_only,
+        include_filename=tuple(include_filename or ()),
+        exclude_filename=tuple(exclude_filename or ()),
+        since=_parse_date_bound(since, "--since", end=False),
+        until=_parse_date_bound(until, "--until", end=True),
+        video_directory=video_directory,
+        screenshot_directory=screenshot_directory,
+        live_photo_directory=live_photo_directory,
+        xmp_only=xmp_only,
         resume=resume,
     )
 
@@ -247,6 +267,7 @@ def _render_photo_sync_result(
                 ("Skipped", payload["skipped_count"]),
                 ("Deleted", payload["deleted_count"]),
                 ("Listed", payload["listed_count"]),
+                ("Exported", payload.get("exported_count", 0)),
             ],
         )
     )
@@ -994,6 +1015,36 @@ def photos_sync(
         "--dry-run",
         help="Preview sync actions without writing files or state.",
     ),
+    skip_screenshots: bool = typer.Option(
+        False, "--skip-screenshots", help="Exclude screenshots."
+    ),
+    videos_only: bool = typer.Option(
+        False, "--videos-only", help="Select standalone movies only."
+    ),
+    include_filename: list[str] | None = typer.Option(
+        None, "--include-filename", help="Include original filename glob (repeatable)."
+    ),
+    exclude_filename: list[str] | None = typer.Option(
+        None, "--exclude-filename", help="Exclude original filename glob (repeatable)."
+    ),
+    since: str | None = typer.Option(
+        None, "--since", help="Capture date or time, inclusive."
+    ),
+    until: str | None = typer.Option(
+        None, "--until", help="Inclusive capture date or exclusive time."
+    ),
+    video_directory: str = typer.Option(
+        "", "--video-directory", help="Movie subdirectory."
+    ),
+    screenshot_directory: str = typer.Option(
+        "", "--screenshot-directory", help="Screenshot subdirectory."
+    ),
+    live_photo_directory: str = typer.Option(
+        "", "--live-photo-directory", help="Live Photo video subdirectory."
+    ),
+    xmp_only: bool = typer.Option(
+        False, "--xmp-only", help="Export only XMP metadata without downloading media."
+    ),
     resume: bool = typer.Option(
         False, "--resume", help="Keep verified partial Photos downloads for retry."
     ),
@@ -1033,6 +1084,16 @@ def photos_sync(
         only_print_filenames=only_print_filenames,
         dry_run=dry_run,
         auto_delete=auto_delete,
+        skip_screenshots=skip_screenshots,
+        videos_only=videos_only,
+        include_filename=include_filename,
+        exclude_filename=exclude_filename,
+        since=since,
+        until=until,
+        video_directory=video_directory,
+        screenshot_directory=screenshot_directory,
+        live_photo_directory=live_photo_directory,
+        xmp_only=xmp_only,
         resume=resume,
     )
     try:
@@ -1175,6 +1236,36 @@ def photos_watch(  # noqa: S3776
         "--dry-run",
         help="Preview sync actions without writing files or state.",
     ),
+    skip_screenshots: bool = typer.Option(
+        False, "--skip-screenshots", help="Exclude screenshots."
+    ),
+    videos_only: bool = typer.Option(
+        False, "--videos-only", help="Select standalone movies only."
+    ),
+    include_filename: list[str] | None = typer.Option(
+        None, "--include-filename", help="Include original filename glob (repeatable)."
+    ),
+    exclude_filename: list[str] | None = typer.Option(
+        None, "--exclude-filename", help="Exclude original filename glob (repeatable)."
+    ),
+    since: str | None = typer.Option(
+        None, "--since", help="Capture date or time, inclusive."
+    ),
+    until: str | None = typer.Option(
+        None, "--until", help="Inclusive capture date or exclusive time."
+    ),
+    video_directory: str = typer.Option(
+        "", "--video-directory", help="Movie subdirectory."
+    ),
+    screenshot_directory: str = typer.Option(
+        "", "--screenshot-directory", help="Screenshot subdirectory."
+    ),
+    live_photo_directory: str = typer.Option(
+        "", "--live-photo-directory", help="Live Photo video subdirectory."
+    ),
+    xmp_only: bool = typer.Option(
+        False, "--xmp-only", help="Export only XMP metadata without downloading media."
+    ),
     resume: bool = typer.Option(
         False, "--resume", help="Keep verified partial Photos downloads for retry."
     ),
@@ -1227,6 +1318,16 @@ def photos_watch(  # noqa: S3776
         only_print_filenames=only_print_filenames,
         dry_run=dry_run,
         auto_delete=auto_delete,
+        skip_screenshots=skip_screenshots,
+        videos_only=videos_only,
+        include_filename=include_filename,
+        exclude_filename=exclude_filename,
+        since=since,
+        until=until,
+        video_directory=video_directory,
+        screenshot_directory=screenshot_directory,
+        live_photo_directory=live_photo_directory,
+        xmp_only=xmp_only,
         resume=resume,
     )
     try:

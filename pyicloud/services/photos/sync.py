@@ -5,8 +5,9 @@ from __future__ import annotations
 from collections.abc import Callable, Generator, Iterable, Iterator, Sized
 from contextlib import closing, nullcontext
 from dataclasses import dataclass, field, replace
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 import errno
+from fnmatch import fnmatchcase
 from functools import partial
 import hashlib
 import json
@@ -19,6 +20,7 @@ import time
 from typing import Any, cast
 import unicodedata
 
+from ._dates import _date_bound_utc
 from .constants import (
     legacy_shared_stream_unsupported_message,
     unsupported_shared_library_album_message,
@@ -26,6 +28,7 @@ from .constants import (
 from .exceptions import PhotosServiceException
 from .materialize import (
     apply_align_raw_policy,
+    has_exportable_xmp,
     set_exif_datetime_if_missing,
     verified_xmp_sidecar,
     write_xmp_sidecar,
@@ -70,6 +73,37 @@ class PhotoSyncOptions:
     auto_delete: bool = False
     resume: bool = False
 
+    skip_screenshots: bool = False
+    videos_only: bool = False
+    include_filename: tuple[str, ...] = ()
+    exclude_filename: tuple[str, ...] = ()
+    since: date | datetime | None = None
+    until: date | datetime | None = None
+    video_directory: str = ""
+    screenshot_directory: str = ""
+    live_photo_directory: str = ""
+    xmp_only: bool = False
+
+    def selection_payload(self) -> dict[str, Any]:
+        """Keep legacy target keys unchanged when selection is disabled."""
+        values = {
+            "skip_screenshots": self.skip_screenshots,
+            "videos_only": self.videos_only,
+            "include_filename": sorted({
+                _path_key(pattern) for pattern in self.include_filename
+            }),
+            "exclude_filename": sorted({
+                _path_key(pattern) for pattern in self.exclude_filename
+            }),
+            "since": str(_date_bound_utc(self.since)) if self.since else None,
+            "until": str(_date_bound_utc(self.until)) if self.until else None,
+            "video_directory": self.video_directory,
+            "screenshot_directory": self.screenshot_directory,
+            "live_photo_directory": self.live_photo_directory,
+            "xmp_only": self.xmp_only,
+        }
+        return {key: value for key, value in values.items() if value}
+
     def normalized_albums(self) -> tuple[str, ...]:
         """Return a stable album selection tuple."""
 
@@ -89,6 +123,7 @@ class PhotoSyncOptions:
             "skip_videos": self.skip_videos,
             "skip_live_photos": self.skip_live_photos,
             "align_raw": self.align_raw,
+            **self.selection_payload(),
         }
 
     def target_key(self) -> str:
@@ -155,6 +190,8 @@ class PhotoSyncResult:
     listed_count: int = 0
     items: list[PhotoSyncItem] = field(default_factory=list)
 
+    exported_count: int = 0
+
     def as_dict(self) -> dict[str, Any]:
         """Return a JSON-friendly summary payload."""
 
@@ -169,6 +206,7 @@ class PhotoSyncResult:
             "skipped_count": self.skipped_count,
             "deleted_count": self.deleted_count,
             "listed_count": self.listed_count,
+            "exported_count": self.exported_count,
             "items": [item.as_dict() for item in self.items],
         }
 
@@ -197,8 +235,46 @@ def watch_photo_sync(
         sleep_fn(interval_seconds)
 
 
+def _validate_selection(options: PhotoSyncOptions) -> None:
+    if options.videos_only and options.skip_videos:
+        raise PhotosServiceException("--videos-only conflicts with --skip-videos.")
+    if options.selection_payload() and (
+        options.auto_delete or options.keep_icloud_recent_days is not None
+    ):
+        raise PhotosServiceException(
+            "Custom Photos selections and routes cannot use automatic deletion."
+        )
+    if options.xmp_only and (
+        options.set_exif_datetime
+        or options.resume
+        or options.until_found is not None
+        or options.size != "original"
+        or options.align_raw != "as-is"
+    ):
+        raise PhotosServiceException(
+            "--xmp-only requires original names and cannot edit, "
+            "resume or stop at existing media."
+        )
+    lower, upper = _date_bound_utc(options.since), _date_bound_utc(options.until)
+    if lower and upper and lower >= upper:
+        raise PhotosServiceException("--since must precede --until.")
+    for route in (
+        options.video_directory,
+        options.screenshot_directory,
+        options.live_photo_directory,
+    ):
+        if route and (
+            _safe_relative_folder(route) != route
+            or _path_key(route.split("/")[0]) == SYNC_STATE_DIRECTORY
+        ):
+            raise PhotosServiceException(
+                "Photos routes must be safe relative subdirectories."
+            )
+
+
 def validate_photo_sync_options(options: PhotoSyncOptions) -> None:
     """Validate mutually exclusive settings before service access."""
+    _validate_selection(options)
     if options.auto_delete and options.keep_icloud_recent_days is not None:
         raise PhotosServiceException(
             "--auto-delete cannot be combined with --keep-icloud-recent-days."
@@ -292,16 +368,20 @@ def run_photo_sync(  # noqa: S3776
             _path_key(entry.relative_path): (entry.asset_id, entry.resource_key)
             for entry in tracked_resources
         }
-        if options.until_found is None and _can_short_circuit(
-            state=state,
-            directory=options.directory,
-            current_cursor=current_cursor,
-            auto_delete=options.auto_delete,
-            dry_run=options.dry_run,
-            only_print_filenames=options.only_print_filenames,
-            xmp_sidecar=options.xmp_sidecar,
-            set_exif_datetime=options.set_exif_datetime,
-            keep_icloud_recent_days=options.keep_icloud_recent_days,
+        if (
+            not options.selection_payload()
+            and options.until_found is None
+            and _can_short_circuit(
+                state=state,
+                directory=options.directory,
+                current_cursor=current_cursor,
+                auto_delete=options.auto_delete,
+                dry_run=options.dry_run,
+                only_print_filenames=options.only_print_filenames,
+                xmp_sidecar=options.xmp_sidecar,
+                set_exif_datetime=options.set_exif_datetime,
+                keep_icloud_recent_days=options.keep_icloud_recent_days,
+            )
         ):
             result.short_circuited = True
             return result
@@ -326,8 +406,26 @@ def run_photo_sync(  # noqa: S3776
         # Remote retention acts inside the loop. Validate the entire listing first.
         if options.keep_icloud_recent_days is not None:
             assets = iter(list(assets))
+        lower, upper = _date_bound_utc(options.since), _date_bound_utc(options.until)
         for asset in assets:
             present_assets.add(asset.id)
+            if not _matches_asset(asset, options):
+                continue
+            if lower or upper:
+                captured = _asset_datetime(asset, "asset_date")
+                if captured is None:
+                    _record_skip(
+                        result,
+                        asset.id,
+                        "asset",
+                        asset.filename,
+                        "unknown-capture-date",
+                    )
+                    sync_complete = False
+                    consecutive_seen = 0
+                    continue
+                if (lower and captured < lower) or (upper and captured >= upper):
+                    continue
             added_at = _asset_datetime(asset, "added_date", "asset_date")
             if cutoff is not None:
                 if added_at is None:
@@ -339,6 +437,9 @@ def run_photo_sync(  # noqa: S3776
                     continue
                 if added_at < cutoff:
                     continue
+            if options.xmp_only:
+                _export_sidecar(asset, options, result, reserved_paths)
+                continue
             refreshes_before = getattr(asset, "_download_refreshes", 0)
             resources = _select_resources(asset, options)
             if not resources:
@@ -366,9 +467,7 @@ def run_photo_sync(  # noqa: S3776
                 relative_path = (
                     manifest.relative_path
                     if manifest is not None
-                    else _render_relative_path(
-                        asset, resource, options.folder_structure
-                    )
+                    else _routed_path(asset, resource, resource_key, options)
                 )
                 try:
                     target_path = _safe_target_path(options.directory, relative_path)
@@ -708,7 +807,12 @@ def run_photo_sync(  # noqa: S3776
                 ):
                     _cleanup_stale(options, state, registry, scope, stale, result)
 
-        if sync_complete and not preview and options.until_found is None:
+        if (
+            sync_complete
+            and not preview
+            and options.until_found is None
+            and not options.xmp_only
+        ):
             state.set_sync_cursor(current_cursor)
 
     return result
@@ -836,6 +940,81 @@ def _iter_sync_assets(  # noqa: S3776
             continue
         seen.add(asset.id)
         yield asset
+
+
+def _matches_asset(asset: Any, options: PhotoSyncOptions) -> bool:
+    if options.xmp_only and _intentionally_excluded(asset, options):
+        return False
+    if options.videos_only and asset.item_type != "movie":
+        return False
+    if options.skip_screenshots and getattr(asset, "is_screenshot", False):
+        return False
+    if not options.include_filename and not options.exclude_filename:
+        return True
+    name = _path_key(asset.filename)
+    return (
+        not options.include_filename
+        or any(
+            fnmatchcase(name, _path_key(pattern))
+            for pattern in options.include_filename
+        )
+    ) and not any(
+        fnmatchcase(name, _path_key(pattern)) for pattern in options.exclude_filename
+    )
+
+
+def _routed_path(asset: Any, resource: Any, key: str, options: PhotoSyncOptions) -> str:
+    route = ""
+    if key.endswith("_video"):
+        route = options.live_photo_directory
+    elif asset.item_type == "movie":
+        route = options.video_directory
+    elif options.screenshot_directory and getattr(asset, "is_screenshot", False):
+        route = options.screenshot_directory
+    return (
+        PurePosixPath(route)
+        / _render_relative_path(asset, resource, options.folder_structure)
+    ).as_posix()
+
+
+def _export_sidecar(
+    asset: Any, options: PhotoSyncOptions, result: PhotoSyncResult, reserved: set[str]
+) -> None:
+    relative = _routed_path(asset, asset, "original", options)
+    name = relative + ".xmp"
+    record = getattr(asset, "_asset_record", None)
+    if _path_key(name) in reserved:
+        _record_skip(result, asset.id, "xmp", name, "path-conflict")
+        return
+    reserved.add(_path_key(name))
+    try:
+        path = _safe_target_path(options.directory, relative)
+        sidecar = _safe_target_path(options.directory, name)
+        if not has_exportable_xmp(record):
+            _record_skip(result, asset.id, "xmp", name, "missing-metadata")
+            return
+        if sidecar.exists():
+            reason = (
+                "already-current"
+                if verified_xmp_sidecar(path, record)
+                else "xmp-conflict"
+            )
+            _record_skip(result, asset.id, "xmp", name, reason)
+            return
+        if options.dry_run or options.only_print_filenames:
+            result.items.append(PhotoSyncItem(asset.id, "xmp", name, "listed"))
+            result.listed_count += 1
+            return
+        path.parent.mkdir(parents=True, exist_ok=True)
+        write_xmp_sidecar(path=path, asset_record=record, dry_run=False)
+        if not verified_xmp_sidecar(path, record):
+            _record_skip(result, asset.id, "xmp", name, "xmp-conflict")
+            return
+    except (PhotosServiceException, OSError, ValueError, OverflowError):
+        _record_skip(result, asset.id, "xmp", name, "xmp-export-failed")
+        return
+    result.items.append(PhotoSyncItem(asset.id, "xmp", name, "exported"))
+    result.exported_count += 1
 
 
 def _select_resources(

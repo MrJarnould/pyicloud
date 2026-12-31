@@ -147,6 +147,25 @@ def set_exif_datetime_if_missing(
         LOGGER.debug("Failed to write %s after EXIF update", path)
 
 
+def has_exportable_xmp(asset_record: Any) -> bool:
+    """Check that the record produces nonempty, valid metadata before export."""
+    try:
+        metadata = build_xmp_metadata(asset_record)
+        if metadata is None or metadata == PhotoXmpMetadata(toolkit=metadata.toolkit):
+            return False
+        ElementTree.fromstring(_xmp_bytes(metadata))
+    except (
+        AttributeError,
+        TypeError,
+        ValueError,
+        OverflowError,
+        OSError,
+        ElementTree.ParseError,
+    ):
+        return False
+    return True
+
+
 def verified_xmp_sidecar(path: Path, asset_record: Any) -> bool:
     """Require the current export without parsing arbitrary local XML."""
     sidecar = path.with_name(f"{path.name}.xmp")

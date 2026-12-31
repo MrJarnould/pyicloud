@@ -10,6 +10,8 @@ Releases from `2.0.0b6` up to `2.7.0` follow [Semantic Versioning](https://semve
 
 ### Added
 
+- Filter Photos sync and watch by filename, capture time or media type, route files to subdirectories and export XMP without downloading media.
+
 - Stream Photos resources and resume interrupted sync and watch downloads with `--resume`.
 
 ### Changed

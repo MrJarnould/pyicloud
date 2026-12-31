@@ -8,8 +8,7 @@ from abc import ABC, abstractmethod
 import base64
 from collections.abc import Callable, Generator, Iterable, Iterator
 from dataclasses import dataclass, replace
-from datetime import date, datetime, timedelta, timezone
-from datetime import time as dt_time
+from datetime import date, datetime, timezone
 import logging
 import os
 from pathlib import Path
@@ -45,6 +44,7 @@ from pyicloud.services.base import BaseService
 from pyicloud.session import PyiCloudSession
 
 from . import _transfer
+from ._dates import _date_bound_utc
 from .client import PhotosCloudKitClient
 from .constants import (
     PRIMARY_ZONE,
@@ -1567,24 +1567,6 @@ _ASSET_DATE_LIST_TYPES = frozenset({
 })
 
 
-def _date_bound_utc(value: date | datetime | None) -> datetime | None:
-    """Return a range bound as an aware UTC datetime, reading naive values as local."""
-
-    if value is None:
-        return None
-    if not isinstance(value, datetime):
-        value = datetime.combine(value, dt_time.min)
-    if value.tzinfo is None:
-        value = value.astimezone()
-    try:
-        return value.astimezone(timezone.utc)
-    except OverflowError:
-        # A bound outside the representable UTC range can be clamped safely.
-        offset = value.utcoffset() or timedelta(0)
-        limit = datetime.max if offset < timedelta(0) else datetime.min
-        return limit.replace(tzinfo=timezone.utc)
-
-
 def _range_predicates(
     newest_first: bool, lower: datetime | None, upper: datetime | None
 ) -> tuple[Callable[[PhotoAsset], bool], Callable[[PhotoAsset], bool]]:
@@ -2935,6 +2917,12 @@ class PhotoAsset:
         )):
             return "image"
         return "movie"
+
+    @property
+    def is_screenshot(self) -> bool:
+        """Whether the Photos record marks this asset as a screenshot."""
+        subtype = record_field_value(self._asset_record, "assetSubtypeV2")
+        return isinstance(subtype, int) and subtype == 3
 
     @property
     def is_live_photo(self) -> bool:
