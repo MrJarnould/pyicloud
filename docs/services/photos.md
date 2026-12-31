@@ -227,6 +227,11 @@ EXIF rewriting can still load a full image into memory.
 
 ### Safe sync and retention
 
+Sync requires a unique live zone for the requested owner. Duplicate matching
+zones cannot supply a sync token. Private cleanup keeps local files when
+account-bound owner discovery is unavailable or a record contradicts it.
+Changing the observed owner resets removal confirmation.
+
 Both deletion options are off by default. Keep them off for an independent
 backup. Do not combine `--auto-delete` with `--keep-icloud-recent-days`.
 

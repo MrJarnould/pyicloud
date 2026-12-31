@@ -18,6 +18,8 @@ Releases from `2.0.0b6` up to `2.7.0` follow [Semantic Versioning](https://semve
 
 ### Changed
 
+- Check Photos zone ownership before cleanup and reject ambiguous sync tokens.
+
 - Require two separate confirmations before moving Shared Library files into recovery.
 
 - `icloud drive download` preserves existing local files by default. Use
