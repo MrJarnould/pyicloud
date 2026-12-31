@@ -8,6 +8,10 @@ Releases from `2.0.0b6` up to `2.7.0` follow [Semantic Versioning](https://semve
 
 ## [Unreleased]
 
+### Added
+
+- Stream standalone Photos downloads and optionally resume them with `--resume`.
+
 ### Changed
 
 - `icloud photos download` preserves existing files by default; pass

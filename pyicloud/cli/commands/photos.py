@@ -19,6 +19,7 @@ from pyicloud.cli.context import (
     check_download_destination,
     get_state,
     service_call,
+    write_photo_stream,
     write_photo_to_path,
 )
 from pyicloud.cli.normalize import (
@@ -828,6 +829,9 @@ def photos_download(
     ),
     library: str = typer.Option("root", "--library", help=_PHOTO_LIBRARY_KEY_HELP),
     output: Path = typer.Option(..., "--output", help="Destination file path."),
+    resume: bool = typer.Option(
+        False, "--resume", help="Keep partial Photos transfers for retry."
+    ),
     overwrite: bool = typer.Option(
         False, "--overwrite", help="Replace an existing regular file on success."
     ),
@@ -872,23 +876,40 @@ def photos_download(
         raise CLIAbort(f"No photo matched '{photo_id}'.") from err
 
     check_download_destination(output, overwrite=overwrite, service="Photos")
-    data = service_call(
-        "Photos",
-        lambda: photo.download(version=version),
-        account_name=api.account_name,
-    )
-    if data is None:
-        raise CLIAbort("No data was returned for that photo version.")
-    resource = photo.resources.get(version)
-    if (
-        resource is not None
-        and resource.size is not None
-        and resource.size != len(data)
-    ):
-        raise CLIAbort(
-            "Photos download size disagrees with the selected resource metadata."
+    stream = getattr(photo, "download_stream", None)
+    if callable(stream):
+        resource = photo.resources.get(version)
+        directory = output.parent / ".pyicloud-partials" if resume else None
+        service_call(
+            "Photos",
+            lambda: write_photo_stream(
+                stream(version, resume_dir=directory),
+                output,
+                overwrite=overwrite,
+                expected_size=resource.size if resource else None,
+            ),
+            account_name=api.account_name,
         )
-    write_photo_to_path(data, output, overwrite=overwrite)
+    else:
+        if resume:
+            raise CLIAbort("This Photos source does not support resumable downloads.")
+        data = service_call(
+            "Photos",
+            lambda: photo.download(version=version),
+            account_name=api.account_name,
+        )
+        if data is None:
+            raise CLIAbort("No data was returned for that photo version.")
+        resource = photo.resources.get(version)
+        if (
+            resource is not None
+            and resource.size is not None
+            and resource.size != len(data)
+        ):
+            raise CLIAbort(
+                "Photos download size disagrees with the selected resource metadata."
+            )
+        write_photo_to_path(data, output, overwrite=overwrite)
     if state.json_output:
         state.write_json({
             "photo_id": photo_id,

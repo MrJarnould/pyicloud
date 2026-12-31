@@ -1180,3 +1180,27 @@ def write_photo_to_path(data: bytes, output: Path, *, overwrite: bool = False) -
     ):
         if file_out.write(data) != len(data):
             raise CLIAbort("Incomplete write to the Photos download staging file.")
+
+
+def write_photo_stream(
+    chunks: Generator[bytes],
+    output: Path,
+    *,
+    overwrite: bool,
+    expected_size: int | None,
+) -> None:
+    """Close the stream and validate its length before atomic publication."""
+    with (
+        _download_errors("Photos"),
+        _atomic_download_file(output, overwrite=overwrite, service="Photos") as target,
+        closing(chunks),
+    ):
+        written = 0
+        for chunk in chunks:
+            written += len(chunk)
+            if expected_size is not None and written > expected_size:
+                raise CLIAbort("Photos download exceeded its expected size.")
+            if target.write(chunk) != len(chunk):
+                raise CLIAbort("Incomplete Photos staging write.")
+        if not written or (expected_size is not None and written != expected_size):
+            raise CLIAbort("Incomplete Photos download.")

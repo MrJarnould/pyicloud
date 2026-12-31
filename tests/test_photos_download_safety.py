@@ -282,3 +282,29 @@ def test_concurrent_photo_symlink_is_rejected_on_overwrite(download_dir: Path) -
     assert output.is_symlink()
     assert referent.read_bytes() == b"keep"
     assert set(download_dir.iterdir()) == {output, referent}
+
+
+@pytest.mark.parametrize("data", [b"photo-1:original", b"tiny", b"x" * 17])
+def test_stream_publication(download_dir: Path, data: bytes) -> None:
+    """Only publish a complete streamed file and forward the cache directory."""
+    api = FakeAPI()
+    photo = api.photos.all["photo-1"]
+    output = download_dir / "image"
+    output.write_bytes(b"old")
+
+    def stream(version: str, *, resume_dir: Path) -> Generator[bytes]:
+        assert version == "original"
+        assert resume_dir == download_dir / ".pyicloud-partials"
+        yield data[:2]
+        assert output.read_bytes() == b"old"
+        yield data[2:]
+
+    with patch.object(photo, "download_stream", stream, create=True):
+        result = _download(api, output, "--overwrite", "--resume")
+    assert (result.exit_code == 0) == (len(data) == 16)
+    assert output.read_bytes() == (data if len(data) == 16 else b"old")
+
+
+def test_resume_requires_stream(download_dir: Path) -> None:
+    """No silent buffered fallback on unsupported sources."""
+    assert _download(FakeAPI(), download_dir / "image", "--resume").exit_code != 0

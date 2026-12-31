@@ -13,6 +13,13 @@ boundaries are not additional public import guarantees.
 
 ## Photos CLI
 
+`icloud photos download ID --output PATH --resume` keeps interrupted
+transfers in a private `.pyicloud-partials` directory beside the output.
+Rerun the same command to retry. The SDK restarts if the CDN cannot
+confirm a matching range. Resume requires the streaming Photos SDK and
+does not apply to legacy shared streams. Partial media is unencrypted.
+Use a trusted destination. Existing files still require `--overwrite`.
+
 The Photos CLI is split into browse commands and sync commands:
 
 - `icloud photos libraries`, `albums`, `list`, `get`, `changes`, and `sync-cursor`
