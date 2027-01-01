@@ -7916,3 +7916,42 @@ def test_photos_bounded_json_watch_terminal_outcome(ending: str) -> None:
         assert rows[0]["status"] == (
             "uncertain" if ending == "uncertain" else "complete"
         )
+
+
+@pytest.mark.parametrize("output_format", ["text", "json"])
+@pytest.mark.parametrize("command", ["sync", "watch"])
+def test_photos_cli_independent_album_stops(output_format: str, command: str) -> None:
+    """The CLI visits later albums and reports the album that reached its bound."""
+    with _review_temp() as folder:
+        api = FakeAPI()
+        first = FakePhotoAlbum("First", [FakePhoto("a", "a.jpg")])
+        second = FakePhotoAlbum("Second", [])
+        library = api.photos.libraries["root"]
+        library.albums = FakeAlbumContainer([first, second])
+        args = ("--directory", str(folder), "--album", "First", "--album", "Second")
+        baseline = _invoke(api, "photos", "sync", *args, output_format="json")
+        assert baseline.exit_code == 0
+        second._photos.append(FakePhoto("later", "later.jpg"))
+        watch_args = (
+            ("--interval", "1", "--iterations", "1") if command == "watch" else ()
+        )
+        response = _invoke(
+            api,
+            "photos",
+            command,
+            *args,
+            "--until-found",
+            "1",
+            *watch_args,
+            output_format=output_format,
+        )
+        assert response.exit_code == 0
+        assert (folder / "later.jpg").exists()
+        if output_format == "json":
+            parsed = json.loads(response.stdout)
+            payload = parsed[0] if command == "watch" else parsed
+            assert payload["status"] == "bounded"
+            assert not payload["cursor_committed"] and payload["downloaded_count"] == 1
+            assert [stop["name"] for stop in payload["bounded_albums"]] == ["First"]
+        else:
+            assert "Stopped album First" in response.stdout

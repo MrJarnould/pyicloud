@@ -285,6 +285,12 @@ def _render_photo_sync_result(
             ],
         )
     )
+    for stop in payload.get("bounded_albums", []):
+        state.console.print(
+            f"Stopped album {stop['name']} after {stop['observed_count']} assets "
+            f"({stop['consecutive_current']} consecutive current).",
+            markup=False,
+        )
     for issue in payload.get("incomplete_albums", []):
         state.console.print(
             f"Incomplete album {issue['name']}: expected {issue['expected_count']}, "
@@ -1010,7 +1016,7 @@ def photos_sync(
         None,
         "--until-found",
         min=1,
-        help="Stop after N consecutive assets with all requested files current.",
+        help="Stop each album after N consecutive fully current assets.",
     ),
     skip_videos: bool = typer.Option(
         False,
@@ -1232,7 +1238,7 @@ def photos_watch(  # noqa: S3776
         None,
         "--until-found",
         min=1,
-        help="Stop after N consecutive assets with all requested files current.",
+        help="Stop each album after N consecutive fully current assets.",
     ),
     skip_videos: bool = typer.Option(
         False,

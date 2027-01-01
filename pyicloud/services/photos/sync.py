@@ -36,6 +36,7 @@ from pyicloud.exceptions import (
     PyiCloudConnectionException,
 )
 
+from ._album_scan import AlbumEarlyStop, AlbumScanProgress
 from ._dates import _date_bound_utc
 from ._sync_status import AlbumScanIssue, sync_status
 from .constants import (
@@ -223,6 +224,7 @@ class PhotoSyncResult:
     cursor_committed: bool = False
     preview: bool = False
     incomplete_albums: list[AlbumScanIssue] = field(default_factory=list)
+    bounded_albums: list[AlbumEarlyStop] = field(default_factory=list)
 
     @property
     def status(self) -> str:
@@ -251,6 +253,7 @@ class PhotoSyncResult:
             "cursor_committed": self.cursor_committed,
             "preview": self.preview,
             "incomplete_albums": [issue.as_dict() for issue in self.incomplete_albums],
+            "bounded_albums": [stop.as_dict() for stop in self.bounded_albums],
             "items": [item.as_dict() for item in self.items],
         }
 
@@ -322,6 +325,8 @@ def _validate_selection(options: PhotoSyncOptions) -> None:
 def validate_photo_sync_options(options: PhotoSyncOptions) -> None:
     """Validate mutually exclusive settings before service access."""
     _validate_selection(options)
+    if any(not name for name in options.albums):
+        raise PhotosServiceException("Photo album selectors cannot be empty.")
     if options.auto_delete and options.keep_icloud_recent_days is not None:
         raise PhotosServiceException(
             "--auto-delete cannot be combined with --keep-icloud-recent-days."
@@ -420,7 +425,6 @@ def run_photo_sync(  # noqa: S3776
         result.sync_cursor = current_cursor
         sync_complete = True
         fallback_used = False
-        bounded_stop = False
         tracked_resources = list(state.iter_resources())
         tracked_paths = {
             _path_key(entry.relative_path): (entry.asset_id, entry.resource_key)
@@ -449,7 +453,7 @@ def run_photo_sync(  # noqa: S3776
             state.set_sync_cursor(None)
         present_assets: set[str] = set()
         reserved_paths: set[str] = set()
-        consecutive_seen = 0
+        progress = AlbumScanProgress(options.until_found)
         cutoff = None
         if options.recent is not None:
             cutoff = datetime.now(timezone.utc) - timedelta(days=options.recent)
@@ -460,12 +464,15 @@ def run_photo_sync(  # noqa: S3776
         )
 
         incomplete = result.incomplete_albums
-        assets = _iter_sync_assets(service, selected_library, options, incomplete)
+        assets = _iter_sync_assets(
+            service, selected_library, options, incomplete, progress=progress
+        )
         lower, upper = _date_bound_utc(options.since), _date_bound_utc(options.until)
         pending: list[_RetentionCandidate] = []
         for asset in assets:
             present_assets.add(asset.id)
             if not _matches_asset(asset, options):
+                progress.record(asset.id, None)
                 continue
             if lower or upper:
                 captured = _asset_datetime(asset, "asset_date")
@@ -478,20 +485,20 @@ def run_photo_sync(  # noqa: S3776
                         "unknown-capture-date",
                     )
                     sync_complete = False
-                    consecutive_seen = 0
                     continue
                 if (lower and captured < lower) or (upper and captured >= upper):
+                    progress.record(asset.id, None)
                     continue
             added_at = _asset_datetime(asset, "added_date", "asset_date")
             if cutoff is not None:
                 if added_at is None:
-                    consecutive_seen = 0
                     _record_skip(
                         result, asset.id, "asset", asset.filename, "unknown-added-date"
                     )
                     sync_complete = False
                     continue
                 if added_at < cutoff:
+                    progress.record(asset.id, None)
                     continue
             if options.xmp_only:
                 _export_sidecar(asset, options, result, reserved_paths)
@@ -503,8 +510,9 @@ def run_photo_sync(  # noqa: S3776
             refreshes_before = getattr(asset, "_download_refreshes", 0)
             resources = _select_resources(asset, options)
             if not resources:
-                if not _intentionally_excluded(asset, options):
-                    consecutive_seen = 0
+                if _intentionally_excluded(asset, options):
+                    progress.record(asset.id, None)
+                else:
                     _record_skip(
                         result,
                         asset.id,
@@ -610,6 +618,9 @@ def run_photo_sync(  # noqa: S3776
                     confirmed.append(manifest)
                     reserved_paths.add(_path_key(relative_path))
                     asset_paths.append(relative_path)
+                    metadata_was_current = _metadata_current_before_export(
+                        asset, resource_key, target_path, options
+                    )
                     if not _try_local_metadata(
                         asset,
                         resource,
@@ -622,7 +633,7 @@ def run_photo_sync(  # noqa: S3776
                         sync_complete = False
                         asset_ready_for_delete = False
                         continue
-                    if not preview or not needs_revision:
+                    if metadata_was_current and (not preview or not needs_revision):
                         current_resources += 1
                     continue
 
@@ -800,32 +811,27 @@ def run_photo_sync(  # noqa: S3776
                             asset, confirmed, len(resources), refreshes_before
                         )
                     )
-            if options.until_found is not None:
-                if (
-                    selection_complete
-                    and current_resources == len(resources)
-                    and getattr(asset, "_download_refreshes", 0) == refreshes_before
-                ):
-                    consecutive_seen += 1
-                else:
-                    consecutive_seen = 0
-                if consecutive_seen >= options.until_found:
-                    bounded_stop = sync_complete
-                    sync_complete = False
-                    break
+            progress.record(
+                asset.id,
+                selection_complete
+                and current_resources == len(resources)
+                and getattr(asset, "_download_refreshes", 0) == refreshes_before,
+            )
 
+        result.bounded_albums = progress.stopped
         for issue in incomplete:
             sync_complete = False
             result.completion_reason = "incomplete-album-scan"
             _record_skip(result, "", "album", issue.name, "incomplete-album-scan")
-        if not incomplete and (sync_complete or bounded_stop):
+        if not incomplete and sync_complete:
             if not current_cursor:
                 sync_complete = False
                 result.completion_reason = "missing-cursor"
             elif _sync_cursor(selected_library, service) != current_cursor:
                 sync_complete = False
                 result.completion_reason = "inventory-changed"
-            elif bounded_stop:
+            elif result.bounded_albums:
+                sync_complete = False
                 result.completion_reason = "until-found"
         if pending:
             for candidate in pending:
@@ -1009,13 +1015,30 @@ def _scan_album(album: Any, incomplete: list[AlbumScanIssue] | None) -> Iterator
             )
 
 
+def _find_sync_album(container: Any, name: str) -> Any:
+    """Reject ambiguous names in the legacy iterable album inventory."""
+    if isinstance(container, Iterable):
+        matches = [
+            album
+            for album in container
+            if name in (getattr(album, "name", None), getattr(album, "fullname", None))
+        ]
+        if len(matches) > 1:
+            raise PhotosServiceException(f"Photo album '{name}' is ambiguous.")
+        if matches:
+            return matches[0]
+    return container.find(name)
+
+
 def _iter_sync_assets(  # noqa: S3776
     service: Any,
     library: Any,
     options: PhotoSyncOptions,
     incomplete: list[AlbumScanIssue] | None = None,
+    *,
+    progress: AlbumScanProgress | None = None,
 ) -> Iterator[Any]:
-    seen: set[str] = set()
+    scan = progress if progress is not None else AlbumScanProgress()
     album_names = options.normalized_albums()
     if album_names:
         album_container = getattr(library, "albums", getattr(service, "albums", None))
@@ -1023,9 +1046,9 @@ def _iter_sync_assets(  # noqa: S3776
             raise PhotosServiceException(
                 f"Photo library '{options.library}' does not support album-based sync."
             )
-        albums = []
-        for album_name in album_names:
-            album = album_container.find(album_name)
+        albums: dict[str | int, Any] = {}
+        for album_name in dict.fromkeys(album_names):
+            album = _find_sync_album(album_container, album_name)
             if album is None:
                 if getattr(library, "scope", None) == "shared-library":
                     raise PhotosServiceException(
@@ -1037,13 +1060,12 @@ def _iter_sync_assets(  # noqa: S3776
                 raise PhotosServiceException(
                     f"No album named '{album_name}' was found."
                 )
-            albums.append(album)
-        for album in albums:
-            for asset in _scan_album(album, incomplete):
-                if asset.id in seen:
-                    continue
-                seen.add(asset.id)
-                yield asset
+            identity = getattr(album, "id", None)
+            albums.setdefault(
+                identity if isinstance(identity, str) and identity else id(album), album
+            )
+        for album in albums.values():
+            yield from scan.scan(album, _scan_album(album, incomplete))
         return
 
     if getattr(library, "recently_added", None) is not None and (
@@ -1056,11 +1078,7 @@ def _iter_sync_assets(  # noqa: S3776
         raise PhotosServiceException(
             f"Photo library '{options.library}' does not expose a default asset feed."
         )
-    for asset in _scan_album(source, incomplete):
-        if asset.id in seen:
-            continue
-        seen.add(asset.id)
-        yield asset
+    yield from scan.scan(source, _scan_album(source, incomplete))
 
 
 def _matches_asset(asset: Any, options: PhotoSyncOptions) -> bool:
@@ -1692,6 +1710,18 @@ def _valid_download(
     if isinstance(data, Iterator):
         return True
     return bool(data) and (resource.size is None or len(data or b"") == resource.size)
+
+
+def _metadata_current_before_export(
+    asset: Any, resource_key: str, target_path: Path, options: PhotoSyncOptions
+) -> bool:
+    """Do not count a newly created sidecar as previously current."""
+    return (
+        options.until_found is None
+        or not options.xmp_sidecar
+        or resource_key.endswith("_video")
+        or verified_xmp_sidecar(target_path, getattr(asset, "_asset_record", None))
+    )
 
 
 def _try_local_metadata(

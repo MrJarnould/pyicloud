@@ -263,6 +263,9 @@ def normalize_photo_sync_result(result: Any) -> dict[str, Any]:
         "incomplete_albums": [
             issue.as_dict() for issue in getattr(result, "incomplete_albums", [])
         ],
+        "bounded_albums": [
+            stop.as_dict() for stop in getattr(result, "bounded_albums", [])
+        ],
         "downloaded_count": getattr(result, "downloaded_count", 0),
         "skipped_count": getattr(result, "skipped_count", 0),
         "deleted_count": getattr(result, "deleted_count", 0),

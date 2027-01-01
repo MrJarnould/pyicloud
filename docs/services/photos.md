@@ -382,9 +382,18 @@ Three options need special attention when migrating.
 
 - `icloudpd --recent N` selects the latest N assets. PyiCloud's `--recent N`
   selects assets added within the past N **days**.
-- `--until-found N` counts consecutive assets with all requested media already
-  current. A Live Photo counts once. Repairing either component resets the
-  count. Use a full scan to find gaps beyond the stopping point.
+- `--until-found N` counts consecutive assets with all requested media and
+  metadata already current, independently for each selected album (or the
+  default feed when no album is selected). Reaching the threshold in one
+  album does not stop scanning the others. Overlapping assets are exported
+  once; an already-current asset counts once in each album, whereas a newly
+  downloaded or repaired asset resets the count in each. Explicitly excluded
+  assets do not affect the threshold. A Live Photo counts as one asset.
+  The threshold follows each feed's existing order; use a full scan to find
+  gaps beyond the stopping points. Early stopping never commits a completed
+  cursor or authorizes deletion. JSON and text identify stopped albums,
+  including the number of observed assets and consecutive current assets.
+  JSON exposes these records in `bounded_albums`.
 - `icloudpd --skip-live-photos` omits the video companion. PyiCloud's
   `--skip-live-photos` omits the entire pair. Use `--skip-videos` to keep
   the still image if you also want to exclude standalone videos.
