@@ -332,6 +332,9 @@ def run_photo_sync(  # noqa: S3776
         active_masters: set[str] = set()
         present_assets: set[str] = set()
         reserved_paths: set[str] = set()
+        pair_planner = _PairPathPlanner(
+            options, state.get_resource, registry, scope, reserved_paths, tracked_paths
+        )
         consecutive_seen = 0
         cutoff = None
         if options.recent is not None:
@@ -382,15 +385,16 @@ def run_photo_sync(  # noqa: S3776
             asset_paths: list[str] = []
             confirmed: list[SyncedPhotoResource] = []
             current_resources = 0
+            pair_paths = pair_planner.plan(asset, resources, _routed_path)
             for resource_key, resource in resources:
                 manifest = state.get_resource(asset.id, resource_key)
-                relative_path = (
-                    manifest.relative_path
-                    if manifest is not None
-                    else _render_relative_path(
-                        asset, resource, options.folder_structure
-                    )
-                )
+                planned = pair_paths.get(resource_key)
+                if manifest is not None:
+                    relative_path = manifest.relative_path
+                elif planned is not None:
+                    relative_path = planned.relative_path
+                else:
+                    relative_path = _routed_path(asset, resource, resource_key, options)
                 try:
                     target_path = _safe_target_path(options.directory, relative_path)
                 except PhotosServiceException as exc:
@@ -485,17 +489,29 @@ def run_photo_sync(  # noqa: S3776
                     asset_ready_for_delete = False
                 # Never replace an occupied path, including a locally edited file.
                 try:
-                    relative_path = _unique_relative_path(
-                        candidate=relative_path,
-                        asset_id=asset.id,
-                        resource_key=resource_key,
-                        reserved_paths=reserved_paths,
-                        tracked_paths=tracked_paths,
-                        directory=options.directory,
-                        path_available=partial(
-                            _claim_available, registry, claimant=claimant
-                        ),
-                    )
+                    if planned is None:
+                        relative_path = _unique_relative_path(
+                            candidate=relative_path,
+                            asset_id=asset.id,
+                            resource_key=resource_key,
+                            reserved_paths=reserved_paths,
+                            tracked_paths=tracked_paths,
+                            directory=options.directory,
+                            path_available=partial(
+                                _claim_available, registry, claimant=claimant
+                            ),
+                        )
+                    elif not pair_planner.confirm(asset.id, resource_key, planned):
+                        _record_skip(
+                            result,
+                            asset.id,
+                            resource_key,
+                            relative_path,
+                            "pair-path-conflict",
+                        )
+                        asset_ready_for_delete = False
+                        sync_complete = False
+                        continue
                     target_path = _safe_target_path(options.directory, relative_path)
                 except PhotosServiceException:
                     _record_skip(
@@ -944,6 +960,12 @@ def _resolve_resource(
     return None
 
 
+def _routed_path(
+    asset: Any, resource: PhotoResource, _key: str, options: PhotoSyncOptions
+) -> str:
+    return _render_relative_path(asset, resource, options.folder_structure)
+
+
 def _render_relative_path(
     asset: Any, resource: PhotoResource, folder_structure: str
 ) -> str:
@@ -969,6 +991,290 @@ def _render_relative_path(
     return relative.as_posix()
 
 
+def _path_is_available(
+    candidate: str,
+    asset_id: str,
+    resource_key: str,
+    reserved_paths: set[str],
+    tracked_paths: dict[str, tuple[str, str]],
+    directory: Path | None,
+    path_available: Callable[[str], bool] | None,
+) -> bool:
+    key = _path_key(candidate)
+    owner = tracked_paths.get(key)
+    return (
+        not _occupied(directory, candidate)
+        and key not in reserved_paths
+        and (path_available is None or path_available(candidate))
+        and (owner is None or owner == (asset_id, resource_key))
+    )
+
+
+def _collision_discriminator(asset_id: str) -> str:
+    return _shorten_component(
+        _sanitize_path_component(asset_id[:8], fallback="asset"), 16
+    )
+
+
+def _collision_suffix(discriminator: str, index: int) -> str:
+    return f"_{discriminator}" if index == 1 else f"_{discriminator}_{index}"
+
+
+def _matching_pair_names(still: str, motion: str) -> bool:
+    first, second = PurePosixPath(still), PurePosixPath(motion)
+    return bool(
+        first.suffix
+        and second.suffix
+        and _path_key(first.stem) == _path_key(second.stem)
+        and _path_key(first.suffix) != _path_key(second.suffix)
+    )
+
+
+def _matching_live_pairs(paths: dict[str, str]) -> list[tuple[str, str]]:
+    """Match actual same-rendition companions, never original and adjusted."""
+    pairs = [
+        (key, f"{key}_video")
+        for key in paths
+        if not key.endswith("_video")
+        and f"{key}_video" in paths
+        and _matching_pair_names(paths[key], paths[f"{key}_video"])
+    ]
+    used = {key for pair in pairs for key in pair}
+    # Independent still and video quality selection may choose different ordinary
+    # renditions. Only pair an otherwise unambiguous original Live Photo.
+    ordinary = ("original", "medium", "thumb")
+    stills = [key for key in ordinary if key in paths and key not in used]
+    motions = [
+        f"{key}_video"
+        for key in ordinary
+        if f"{key}_video" in paths and f"{key}_video" not in used
+    ]
+    if len(stills) == len(motions) == 1 and _matching_pair_names(
+        paths[stills[0]], paths[motions[0]]
+    ):
+        pairs.append((stills[0], motions[0]))
+    return pairs
+
+
+@dataclass(frozen=True, slots=True)
+class _PlannedPairPath:
+    """One exact destination, optionally bound to a verified existing half."""
+
+    relative_path: str
+    reserved: bool
+    anchor: tuple[SyncedPhotoResource, PhotoResource] | None = None
+
+
+@dataclass(slots=True)
+class _PairPathPlanner:
+    """Reserve new Live Photo names as a unit using the destination registry."""
+
+    options: PhotoSyncOptions
+    lookup_resource: Callable[[str, str], SyncedPhotoResource | None]
+    registry: PhotoSyncState
+    scope: str
+    reserved_paths: set[str]
+    tracked_paths: dict[str, tuple[str, str]]
+
+    def _names(self, resource_key: str, relative_path: str) -> tuple[str, ...]:
+        if self.options.xmp_sidecar and not resource_key.endswith("_video"):
+            return relative_path, relative_path + ".xmp"
+        return (relative_path,)
+
+    def _available(self, asset_id: str, resource_key: str, relative_path: str) -> bool:
+        claimant = _claimant(self.scope, asset_id, resource_key)
+        return all(
+            _path_is_available(
+                name,
+                asset_id,
+                resource_key,
+                self.reserved_paths,
+                self.tracked_paths,
+                self.options.directory,
+                partial(_claim_available, self.registry, claimant=claimant),
+            )
+            for name in self._names(resource_key, relative_path)
+        )
+
+    def _reserve(
+        self,
+        resource_key: str,
+        relative_path: str,
+        anchor: tuple[SyncedPhotoResource, PhotoResource] | None = None,
+    ) -> _PlannedPairPath:
+        self.reserved_paths.update(
+            _path_key(name) for name in self._names(resource_key, relative_path)
+        )
+        return _PlannedPairPath(relative_path, True, anchor)
+
+    def confirm(
+        self, asset_id: str, resource_key: str, planned: _PlannedPairPath
+    ) -> bool:
+        """Recheck the chosen name without releasing another resource's claim."""
+        if not planned.reserved or not self._anchor_unchanged(asset_id, planned):
+            return False
+        keys = {
+            _path_key(name) for name in self._names(resource_key, planned.relative_path)
+        }
+        self.reserved_paths.difference_update(keys)
+        try:
+            return self._available(asset_id, resource_key, planned.relative_path)
+        finally:
+            self.reserved_paths.update(keys)
+
+    def _anchor_unchanged(self, asset_id: str, planned: _PlannedPairPath) -> bool:
+        if planned.anchor is None:
+            return True
+        anchor, resource = planned.anchor
+        current = self.lookup_resource(asset_id, anchor.resource_key)
+        return bool(
+            current is not None
+            and current.relative_path == anchor.relative_path
+            and current.local_digest == anchor.local_digest
+            and self._stable_anchor(
+                asset_id,
+                current,
+                resource,
+                _safe_target_path(self.options.directory, anchor.relative_path),
+            )
+        )
+
+    def plan(
+        self,
+        asset: Any,
+        resources: list[tuple[str, PhotoResource]],
+        render: Callable[[Any, PhotoResource, str, PhotoSyncOptions], str],
+    ) -> dict[str, _PlannedPairPath]:
+        """Plan only selected components; keep pre-existing manifest paths."""
+        if not getattr(asset, "is_live_photo", False) or asset.item_type == "movie":
+            return {}
+        selected = dict(resources)
+        paths = {
+            key: render(asset, resource, key, self.options)
+            for key, resource in resources
+        }
+        planned: dict[str, _PlannedPairPath] = {}
+        for still, motion in _matching_live_pairs(paths):
+            try:
+                planned.update(
+                    self._plan_pair(asset.id, still, motion, selected, paths)
+                )
+            except PhotosServiceException:
+                # A pair whose paths cannot be represented must not silently
+                # split into independently allocated new filenames.
+                for key in (still, motion):
+                    if self.lookup_resource(asset.id, key) is None:
+                        planned[key] = _PlannedPairPath(paths[key], False)
+        return planned
+
+    def _plan_pair(
+        self,
+        asset_id: str,
+        still: str,
+        motion: str,
+        resources: dict[str, PhotoResource],
+        paths: dict[str, str],
+    ) -> dict[str, _PlannedPairPath]:
+        first = self.lookup_resource(asset_id, still)
+        second = self.lookup_resource(asset_id, motion)
+        if first is None and second is None:
+            return self._fresh_pair(asset_id, still, motion, paths)
+        if first is not None and second is None:
+            return self._missing_companion(
+                asset_id, first, resources[still], motion, paths[motion]
+            )
+        if second is not None and first is None:
+            return self._missing_companion(
+                asset_id, second, resources[motion], still, paths[still]
+            )
+        return {}
+
+    def _fresh_pair(
+        self, asset_id: str, still: str, motion: str, paths: dict[str, str]
+    ) -> dict[str, _PlannedPairPath]:
+        first, second = PurePosixPath(paths[still]), PurePosixPath(paths[motion])
+        for path in (first, second):
+            _safe_target_path(self.options.directory, path.as_posix())
+        extension = max((first.suffix, second.suffix), key=_component_bytes)
+        discriminator = _collision_discriminator(asset_id)
+        index = 0
+        while True:
+            stem = first.stem
+            if index:
+                stem = PurePosixPath(
+                    _bounded_filename(
+                        stem + extension,
+                        addition=_collision_suffix(discriminator, index),
+                    )
+                ).stem
+            candidates = {
+                still: first.with_name(stem + first.suffix).as_posix(),
+                motion: second.with_name(stem + second.suffix).as_posix(),
+            }
+            if self._pair_available(asset_id, candidates):
+                return {
+                    key: self._reserve(key, path) for key, path in candidates.items()
+                }
+            index += 1
+
+    def _pair_available(self, asset_id: str, candidates: dict[str, str]) -> bool:
+        names = [
+            _path_key(name)
+            for key, path in candidates.items()
+            for name in self._names(key, path)
+        ]
+        if len(names) != len(set(names)):
+            raise PhotosServiceException("Overlapping Live Photo pair destinations.")
+        return all(
+            self._available(asset_id, key, path) for key, path in candidates.items()
+        )
+
+    def _missing_companion(
+        self,
+        asset_id: str,
+        anchor: SyncedPhotoResource,
+        resource: PhotoResource,
+        companion_key: str,
+        natural_path: str,
+    ) -> dict[str, _PlannedPairPath]:
+        anchor_path = _safe_target_path(self.options.directory, anchor.relative_path)
+        if not self._stable_anchor(asset_id, anchor, resource, anchor_path):
+            return {}
+        path = PurePosixPath(natural_path)
+        candidate = path.with_name(anchor_path.stem + path.suffix).as_posix()
+        if self._available(asset_id, companion_key, candidate):
+            return {
+                companion_key: self._reserve(
+                    companion_key, candidate, (anchor, resource)
+                )
+            }
+        # Do not silently detach a new companion from an already verified file.
+        return {companion_key: _PlannedPairPath(candidate, False)}
+
+    def _stable_anchor(
+        self,
+        asset_id: str,
+        anchor: SyncedPhotoResource,
+        resource: PhotoResource,
+        path: Path,
+    ) -> bool:
+        return bool(
+            anchor.checksum
+            and getattr(resource, "file_checksum", None) == anchor.file_checksum
+            and anchor.edited == self.options.set_exif_datetime
+            and _is_current_file(path, anchor, resource, anchor.relative_path)
+            and (
+                self.options.keep_icloud_recent_days is None
+                or _owned_verified(
+                    self.registry,
+                    _claimant(self.scope, asset_id, anchor.resource_key),
+                    path,
+                    anchor,
+                )
+            )
+        )
+
+
 def _unique_relative_path(
     *,
     candidate: str,
@@ -979,31 +1285,33 @@ def _unique_relative_path(
     directory: Path | None = None,
     path_available: Callable[[str], bool] | None = None,
 ) -> str:
-    owner = tracked_paths.get(_path_key(candidate))
-    if (
-        not _occupied(directory, candidate)
-        and _path_key(candidate) not in reserved_paths
-        and (path_available is None or path_available(candidate))
-        and (owner is None or owner == (asset_id, resource_key))
+    if _path_is_available(
+        candidate,
+        asset_id,
+        resource_key,
+        reserved_paths,
+        tracked_paths,
+        directory,
+        path_available,
     ):
         return candidate
     path = PurePosixPath(candidate)
     parent = path.parent
-    discriminator = _shorten_component(
-        _sanitize_path_component(asset_id[:8], fallback="asset"), 16
-    )
+    discriminator = _collision_discriminator(asset_id)
     index = 1
     while True:
-        suffix_bits = f"_{discriminator}" if index == 1 else f"_{discriminator}_{index}"
+        suffix_bits = _collision_suffix(discriminator, index)
         next_path = (
             parent / _bounded_filename(path.name, addition=suffix_bits)
         ).as_posix()
-        owner = tracked_paths.get(_path_key(next_path))
-        if (
-            not _occupied(directory, next_path)
-            and _path_key(next_path) not in reserved_paths
-            and (path_available is None or path_available(next_path))
-            and (owner is None or owner == (asset_id, resource_key))
+        if _path_is_available(
+            next_path,
+            asset_id,
+            resource_key,
+            reserved_paths,
+            tracked_paths,
+            directory,
+            path_available,
         ):
             return next_path
         index += 1

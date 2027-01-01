@@ -2945,3 +2945,213 @@ def test_surrogate_in_source_filename_is_sanitized() -> None:
         result = _sync_case(folder, [asset])
         assert result.downloaded_count == 1
         assert result.items[0].path == "photo-.jpg"
+
+
+@pytest.mark.parametrize("occupied", ["live.jpg", "live.mov", "live.jpg.xmp"])
+def test_new_live_pair_uses_one_collision_suffix(occupied: str) -> None:
+    """An occupied still, motion or sidecar must move both new components."""
+    with _review_temp() as folder:
+        asset = _live_sync_asset()
+        existing = folder / occupied
+        existing.write_bytes(b"existing file")
+        preview = _sync_case(folder, [asset], xmp_sidecar=True, dry_run=True)
+        assert [item.path for item in preview.items] == [
+            "live_live.jpg",
+            "live_live.mov",
+        ]
+        assert list(folder.iterdir()) == [existing]
+        result = _sync_case(folder, [asset], xmp_sidecar=True)
+        assert result.downloaded_count == 2
+        assert [item.path for item in result.items] == [
+            "live_live.jpg",
+            "live_live.mov",
+        ]
+        assert (folder / "live_live.jpg").read_bytes() == b"live:original"
+        assert (folder / "live_live.mov").read_bytes() == b"live:original_video"
+        assert (folder / "live_live.jpg.xmp").is_file()
+        assert existing.read_bytes() == b"existing file"
+        again = _sync_case(folder, [asset], "2", xmp_sidecar=True)
+        assert again.downloaded_count == 0
+        assert [item.path for item in again.items] == ["live_live.jpg", "live_live.mov"]
+
+
+def test_live_pair_checks_all_numbered_collision_candidates() -> None:
+    """A collision at a later candidate also moves both halves together."""
+    with _review_temp() as folder:
+        for name in ("live.mov", "live_live.jpg", "live_live_2.mov"):
+            (folder / name).write_bytes(b"existing file")
+        result = _sync_case(folder, [_live_sync_asset()])
+        assert result.downloaded_count == 2
+        assert [item.path for item in result.items] == [
+            "live_live_3.jpg",
+            "live_live_3.mov",
+        ]
+        assert all(
+            (folder / name).read_bytes() == b"existing file"
+            for name in ("live.mov", "live_live.jpg", "live_live_2.mov")
+        )
+
+
+@pytest.mark.parametrize("missing", ["original", "original_video"])
+def test_interrupted_live_pair_reuses_verified_stem(missing: str) -> None:
+    """A missing untracked half joins the previously published, verified half."""
+    with _review_temp() as folder:
+        asset = _live_sync_asset()
+        (folder / "live.mov").write_bytes(b"existing motion")
+        download = asset.download
+
+        def failed_half(version: str = "original", **kwargs: Any) -> bytes:
+            if version == missing:
+                return b""
+            return download(version, **kwargs)
+
+        with patch.object(asset, "download", side_effect=failed_half):
+            first = _sync_case(folder, [asset], xmp_sidecar=True)
+        assert first.downloaded_count == 1
+        assert first.skipped_count + getattr(first, "failed_count", 0) >= 1
+        result = _sync_case(folder, [asset], "2", xmp_sidecar=True)
+        assert result.downloaded_count == 1
+        assert {item.path for item in result.items} == {
+            "live_live.jpg",
+            "live_live.mov",
+        }
+        assert (folder / "live_live.jpg").read_bytes() == b"live:original"
+        assert (folder / "live_live.mov").read_bytes() == b"live:original_video"
+        assert (folder / "live.mov").read_bytes() == b"existing motion"
+
+
+def test_live_pair_respects_claim_for_absent_file() -> None:
+    """A missing file owned by a different sync target remains reserved."""
+    with _review_temp() as folder:
+        asset = _live_sync_asset()
+        assert _sync_case(folder, [asset], skip_videos=True).downloaded_count == 1
+        (folder / "live.jpg").unlink()
+        result = _sync_case(folder, [asset])
+        assert result.downloaded_count == 2
+        assert [item.path for item in result.items] == [
+            "live_live.jpg",
+            "live_live.mov",
+        ]
+        assert not (folder / "live.jpg").exists()
+
+
+def test_long_live_pair_collision_uses_same_bounded_stem() -> None:
+    """Unicode shortening and unequal extension lengths preserve coordinated names."""
+    with _review_temp() as folder:
+        asset = _live_sync_asset()
+        asset.resources["original"].filename = "é" * 180 + ".HEIC"
+        asset.resources["original_video"].filename = "é" * 180 + ".MOV"
+        preview = _sync_case(folder, [asset], dry_run=True)
+        (folder / preview.items[1].path).write_bytes(b"existing motion")
+        result = _sync_case(folder, [asset], xmp_sidecar=True)
+        assert result.downloaded_count == 2
+        still, motion = [Path(item.path) for item in result.items]
+        assert still.stem == motion.stem
+        assert still.stem.endswith("_live")
+        assert len(unicodedata.normalize("NFD", str(still) + ".xmp").encode()) <= 255
+        assert (folder / (str(still) + ".xmp")).is_file()
+
+
+def test_live_pair_collision_during_publication_is_reported() -> None:
+    """A concurrent writer must not silently split a planned pair."""
+    with _review_temp() as folder:
+        asset = _live_sync_asset()
+        download = asset.download
+
+        def occupy_motion(version: str = "original", **kwargs: Any) -> bytes:
+            if version == "original":
+                (folder / "live.mov").write_bytes(b"other writer")
+            return download(version, **kwargs)
+
+        with patch.object(asset, "download", side_effect=occupy_motion):
+            result = _sync_case(folder, [asset])
+        assert result.downloaded_count == 1
+        assert any(item.reason == "pair-path-conflict" for item in result.items)
+        assert (folder / "live.mov").read_bytes() == b"other writer"
+        with SQLitePhotoSyncState(Path(result.state_path)) as state:
+            assert state.get_sync_cursor() is None
+        blocked = _sync_case(folder, [asset], "2")
+        assert blocked.downloaded_count == 0
+        assert any(item.reason == "pair-path-conflict" for item in blocked.items)
+        (folder / "live.mov").unlink()
+        finished = _sync_case(folder, [asset], "3")
+        assert finished.downloaded_count == 1
+        assert (folder / "live.jpg").read_bytes() == b"live:original"
+        assert (folder / "live.mov").read_bytes() == b"live:original_video"
+
+
+def test_live_pair_does_not_follow_unsafe_collision_path() -> None:
+    """A redirected natural path cannot authorize allocation of an orphan half."""
+    with _review_temp() as folder:
+        (folder / "owner.mov").write_bytes(b"existing file")
+        (folder / "live.mov").symlink_to(folder / "owner.mov")
+        result = _sync_case(folder, [_live_sync_asset()])
+        assert result.downloaded_count == 0
+        assert {item.reason for item in result.items} == {
+            "pair-path-conflict",
+            "unsafe-path",
+        }
+        assert not (folder / "live.jpg").exists()
+        assert (folder / "owner.mov").read_bytes() == b"existing file"
+        assert (folder / "live.mov").is_symlink()
+
+
+def test_single_live_rendition_can_pair_independent_qualities() -> None:
+    """One ordinary still and one motion with the same stem remain a pair."""
+    with _review_temp() as folder:
+        asset = _live_sync_asset()
+        asset.resources["medium_video"] = replace(
+            asset.resources["original_video"],
+            key="medium_video",
+            size=len(b"live:medium_video"),
+        )
+        (folder / "live.jpg").write_bytes(b"existing still")
+        result = _sync_case(folder, [asset], live_photo_size="medium")
+        assert result.downloaded_count == 2
+        assert [item.path for item in result.items] == [
+            "live_live.jpg",
+            "live_live.mov",
+        ]
+
+
+def test_different_source_stems_are_not_assumed_to_be_matching_names() -> None:
+    """Preserve distinct source names when no common stem is available."""
+    with _review_temp() as folder:
+        asset = _live_sync_asset()
+        asset.resources["original_video"].filename = "motion.mov"
+        (folder / "live.jpg").write_bytes(b"existing still")
+        result = _sync_case(folder, [asset])
+        assert result.downloaded_count == 2
+        assert [item.path for item in result.items] == ["live_live.jpg", "motion.mov"]
+
+
+def test_missing_companion_rechecks_anchor_before_allocation() -> None:
+    """A local change between planning and allocation cannot anchor a new half."""
+    with _review_temp() as folder:
+        asset = _live_sync_asset()
+        download = asset.download
+
+        def failed_motion(version: str = "original", **kwargs: Any) -> bytes:
+            return b"" if version == "original_video" else download(version, **kwargs)
+
+        with patch.object(asset, "download", side_effect=failed_motion):
+            assert _sync_case(folder, [asset]).downloaded_count == 1
+        original = sync_module._PairPathPlanner.confirm
+
+        def change_anchor(
+            planner: sync_module._PairPathPlanner,
+            asset_id: str,
+            resource_key: str,
+            planned: sync_module._PlannedPairPath,
+        ) -> bool:
+            (folder / "live.jpg").write_bytes(b"edited")
+            return original(planner, asset_id, resource_key, planned)
+
+        with patch.object(sync_module._PairPathPlanner, "confirm", change_anchor):
+            result = _sync_case(folder, [asset], "2")
+        assert result.downloaded_count == 0
+        assert any(item.reason == "pair-path-conflict" for item in result.items)
+        assert not (folder / "live.mov").exists()
+        assert (folder / "live.jpg").read_bytes() == b"edited"
+        with SQLitePhotoSyncState(Path(result.state_path)) as state:
+            assert state.get_sync_cursor() is None

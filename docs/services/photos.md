@@ -137,6 +137,16 @@ files are never renamed automatically. Explicit standalone download destinations
 and the original names exposed by the SDK are unchanged. Overall path length
 and any stricter destination filesystem limits still apply.
 
+New Live Photo still and motion resources with matching source stems are
+allocated together. A collision with either media file or a requested XMP
+sidecar changes both new names by the same discriminator. Previously tracked
+files are never renamed. After an interrupted run, a missing untracked half
+joins the verified existing half if its matching
+path is available. If another file occupies that path, sync reports
+`pair-path-conflict` and leaves the inventory incomplete; move the conflicting
+file aside or choose a separate destination. Existing distinct source or
+manifest stems are not retroactively consolidated.
+
 ### Safe sync and retention
 
 Sync requires a unique live zone for the requested owner. Duplicate matching
