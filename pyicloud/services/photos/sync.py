@@ -22,6 +22,7 @@ import unicodedata
 
 from ._cleanup_group import CleanupMember
 from ._dates import _date_bound_utc
+from ._xmp_export import XmpExporter, XmpOutcome, xmp_scope
 from .constants import (
     legacy_shared_stream_unsupported_message,
     unsupported_shared_library_album_message,
@@ -29,10 +30,8 @@ from .constants import (
 from .exceptions import PhotosServiceException
 from .materialize import (
     apply_align_raw_policy,
-    has_exportable_xmp,
     set_exif_datetime_if_missing,
     verified_xmp_sidecar,
-    write_xmp_sidecar,
 )
 from .models import PhotoResource
 from .state import (
@@ -363,6 +362,12 @@ def run_photo_sync(  # noqa: S3776
         if not state.bind_owner(owner):
             raise PhotosServiceException("Photo sync state belongs to another account.")
         selected_library = _resolve_library(service, options.library)
+        exporter = XmpExporter(
+            options.directory,
+            registry,
+            xmp_scope(owner, selected_library),
+            _safe_target_path,
+        )
         scope = _claim_scope(options, owner, selected_library)
         current_cursor = _sync_cursor(selected_library, service)
         result.sync_cursor = current_cursor
@@ -442,7 +447,10 @@ def run_photo_sync(  # noqa: S3776
                 if added_at < cutoff:
                     continue
             if options.xmp_only:
-                _export_sidecar(asset, options, result, reserved_paths)
+                if not _export_sidecar(
+                    asset, options, result, reserved_paths, exporter
+                ).complete:
+                    sync_complete = False
                 continue
             refreshes_before = getattr(asset, "_download_refreshes", 0)
             resources = _select_resources(asset, options)
@@ -466,6 +474,7 @@ def run_photo_sync(  # noqa: S3776
             asset_paths: list[str] = []
             confirmed: list[SyncedPhotoResource] = []
             current_resources = 0
+            metadata_complete = True
             for resource_key, resource in resources:
                 manifest = state.get_resource(asset.id, resource_key)
                 relative_path = (
@@ -551,19 +560,22 @@ def run_photo_sync(  # noqa: S3776
                     confirmed.append(manifest)
                     reserved_paths.add(_path_key(relative_path))
                     asset_paths.append(relative_path)
-                    if not _try_local_metadata(
+                    metadata = _record_xmp(
+                        exporter,
                         asset,
-                        resource,
                         resource_key,
                         target_path,
                         options,
                         result,
                         relative_path,
-                    ):
+                        reserved=reserved_paths,
+                    )
+                    if not metadata.complete:
+                        metadata_complete = False
                         sync_complete = False
                         asset_ready_for_delete = False
                         continue
-                    if not preview or manifest.checksum:
+                    if metadata.current and (not preview or manifest.checksum):
                         current_resources += 1
                     continue
 
@@ -598,6 +610,20 @@ def run_photo_sync(  # noqa: S3776
                         )
                     )
                     result.listed_count += 1
+                    metadata = _record_xmp(
+                        exporter,
+                        asset,
+                        resource_key,
+                        target_path,
+                        options,
+                        result,
+                        relative_path,
+                        reserved=reserved_paths,
+                    )
+                    if not metadata.complete:
+                        metadata_complete = False
+                        sync_complete = False
+                        asset_ready_for_delete = False
                     continue
 
                 if data is None:
@@ -666,15 +692,18 @@ def run_photo_sync(  # noqa: S3776
                 )
                 result.downloaded_count += 1
                 asset_confirmed_local = True
-                if not _try_local_metadata(
+                metadata = _record_xmp(
+                    exporter,
                     asset,
-                    resource,
                     resource_key,
                     target_path,
                     options,
                     result,
                     relative_path,
-                ):
+                    reserved=reserved_paths,
+                )
+                if not metadata.complete:
+                    metadata_complete = False
                     sync_complete = False
                     asset_ready_for_delete = False
 
@@ -698,7 +727,9 @@ def run_photo_sync(  # noqa: S3776
                             "remote",
                             asset.filename,
                             "skipped",
-                            "unverified-originals",
+                            "unverified-originals"
+                            if metadata_complete
+                            else "unverified-xmp",
                         )
                     )
                     result.skipped_count += 1
@@ -982,43 +1013,27 @@ def _routed_path(asset: Any, resource: Any, key: str, options: PhotoSyncOptions)
 
 
 def _export_sidecar(
-    asset: Any, options: PhotoSyncOptions, result: PhotoSyncResult, reserved: set[str]
-) -> None:
-    relative = _routed_path(asset, asset, "original", options)
+    asset: Any,
+    options: PhotoSyncOptions,
+    result: PhotoSyncResult,
+    reserved: set[str],
+    exporter: XmpExporter,
+) -> XmpOutcome:
+    original = getattr(asset, "resources", {}).get("original") or asset
+    relative = _routed_path(asset, original, "original", options)
     name = relative + ".xmp"
-    record = getattr(asset, "_asset_record", None)
     if _path_key(name) in reserved:
         _record_skip(result, asset.id, "xmp", name, "path-conflict")
-        return
+        return XmpOutcome.CONFLICT
     reserved.add(_path_key(name))
     try:
         path = _safe_target_path(options.directory, relative)
-        sidecar = _safe_target_path(options.directory, name)
-        if not has_exportable_xmp(record):
-            _record_skip(result, asset.id, "xmp", name, "missing-metadata")
-            return
-        if sidecar.exists():
-            reason = (
-                "already-current"
-                if verified_xmp_sidecar(path, record)
-                else "xmp-conflict"
-            )
-            _record_skip(result, asset.id, "xmp", name, reason)
-            return
-        if options.dry_run or options.only_print_filenames:
-            result.items.append(PhotoSyncItem(asset.id, "xmp", name, "listed"))
-            result.listed_count += 1
-            return
-        path.parent.mkdir(parents=True, exist_ok=True)
-        write_xmp_sidecar(path=path, asset_record=record, dry_run=False)
-        if not verified_xmp_sidecar(path, record):
-            _record_skip(result, asset.id, "xmp", name, "xmp-conflict")
-            return
-    except (PhotosServiceException, OSError, ValueError, OverflowError):
-        _record_skip(result, asset.id, "xmp", name, "xmp-export-failed")
-        return
-    result.items.append(PhotoSyncItem(asset.id, "xmp", name, "exported"))
-    result.exported_count += 1
+    except PhotosServiceException:
+        _record_skip(result, asset.id, "xmp", name, "xmp-conflict")
+        return XmpOutcome.CONFLICT
+    return _record_xmp(
+        exporter, asset, "original", path, options, result, relative, metadata_only=True
+    )
 
 
 def _select_resources(
@@ -1297,24 +1312,6 @@ def _sanitize_name(value: str) -> str:
     return sanitized or "target"
 
 
-def _apply_local_metadata(
-    *,
-    asset: Any,
-    _resource: PhotoResource,
-    resource_key: str,
-    target_path: Path,
-    options: PhotoSyncOptions,
-) -> None:
-    if options.dry_run or options.only_print_filenames:
-        return
-    if options.xmp_sidecar and not resource_key.endswith("_video"):
-        write_xmp_sidecar(
-            path=target_path,
-            asset_record=getattr(asset, "_asset_record", None),
-            dry_run=options.dry_run,
-        )
-
-
 def _asset_datetime(asset: Any, *attrs: str) -> datetime | None:
     for attr in attrs:
         value = (
@@ -1421,29 +1418,52 @@ def _valid_download(
     return bool(data) and (resource.size is None or len(data or b"") == resource.size)
 
 
-def _try_local_metadata(
+def _record_xmp(
+    exporter: XmpExporter,
     asset: Any,
-    resource: PhotoResource,
     resource_key: str,
     target_path: Path,
     options: PhotoSyncOptions,
     result: PhotoSyncResult,
     relative_path: str,
-) -> bool:
+    *,
+    metadata_only: bool = False,
+    reserved: set[str] | None = None,
+) -> XmpOutcome:
+    if not (options.xmp_sidecar or metadata_only) or resource_key.endswith("_video"):
+        return XmpOutcome.NOT_REQUESTED
+    name = relative_path + ".xmp"
+    path_key = _path_key(name)
+    if reserved is not None and path_key in reserved:
+        _record_skip(result, asset.id, resource_key + ":xmp", name, "path-conflict")
+        return XmpOutcome.CONFLICT
+    if reserved is not None:
+        reserved.add(path_key)
     try:
-        _apply_local_metadata(
-            asset=asset,
-            _resource=resource,
-            resource_key=resource_key,
-            target_path=target_path,
-            options=options,
+        outcome = exporter.export(
+            target_path,
+            asset.id,
+            resource_key,
+            getattr(asset, "_asset_record", None),
+            preview=options.dry_run or options.only_print_filenames,
         )
-    except OSError:
-        _record_skip(
-            result, asset.id, resource_key, relative_path, "local-metadata-failed"
+    except OSError as exc:
+        del exc
+        outcome = XmpOutcome.FAILED
+    key = "xmp" if metadata_only else resource_key + ":xmp"
+    if outcome in {XmpOutcome.CREATED, XmpOutcome.REFRESHED}:
+        result.items.append(
+            PhotoSyncItem(asset.id, key, name, "exported", outcome.value)
         )
-        return False
-    return True
+        result.exported_count += 1
+    elif outcome in {XmpOutcome.WOULD_CREATE, XmpOutcome.WOULD_REFRESH}:
+        result.items.append(PhotoSyncItem(asset.id, key, name, "listed", outcome.value))
+        result.listed_count += 1
+    elif outcome == XmpOutcome.FAILED:
+        _record_skip(result, asset.id, key, name, outcome.value)
+    else:
+        _record_skip(result, asset.id, key, name, outcome.value)
+    return outcome
 
 
 def _path_key(relative_path: str) -> str:
