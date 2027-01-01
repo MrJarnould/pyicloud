@@ -13,6 +13,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 from requests.exceptions import ConnectionError as TransferError
+from requests.exceptions import InvalidURL, SSLError
 
 from pyicloud.common.cloudkit import CKRecord
 from pyicloud.services.photos import (
@@ -24,6 +25,7 @@ from pyicloud.services.photos import (
     PhotosRateLimited,
     PhotosServiceException,
 )
+from pyicloud.services.photos.exceptions import PhotosTransferError
 
 _SIG = base64.b64encode(bytes(range(235, 255))).decode()
 _ROUTE = base64.urlsafe_b64encode(bytes(range(235, 255))).decode().rstrip("=")
@@ -269,3 +271,22 @@ def test_redirected_partial(folder: Path) -> None:
         list(asset.download_stream(resume_dir=folder))
     with pytest.raises(PhotosApiError):
         list(asset.download_stream(resume_dir=partial))
+
+
+@pytest.mark.parametrize("kind", ["ssl", "url"])
+def test_fatal_request_errors_are_not_resource_errors(kind: str) -> None:
+    """Do not classify certificate or malformed-request errors as recoverable."""
+    asset = _asset()
+    response = _response(200)
+
+    def chunks() -> Generator[bytes]:
+        yield b"abc"
+        raise SSLError("secret") if kind == "ssl" else InvalidURL("secret")
+
+    response.iter_content.return_value = chunks()
+    asset._service.session.request_raw.return_value = response
+    with pytest.raises(PhotosApiError) as error:
+        list(asset.download_stream())
+    assert not isinstance(error.value, PhotosTransferError)
+    assert "secret" not in str(error.value)
+    response.close.assert_called_once()

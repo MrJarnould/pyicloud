@@ -225,6 +225,30 @@ one additional file's worth of disk space. Remove stale partials while no
 transfer is active. Abrupt termination may leave temporary files. JPEG
 EXIF rewriting can still load a full image into memory.
 
+### Sync and watch outcomes
+
+A recoverable media-transfer error is recorded against its asset and resource,
+without publishing incomplete files. Other independent resources can still
+download. Authentication, rate limits, unknown API errors, TLS failures and
+global storage failures abort the run instead of being treated as local skips.
+
+The SDK result and CLI JSON include `failed_count`, `complete` and
+`completion_reason`. Failed actions have a stable reason without the signed
+download URL or server payload. Routine skips remain separate. A false
+`complete` means the run did not establish a complete, stable inventory; it
+can also reflect intentional early stopping (`until-found`) or the need for
+a fresh inventory after remote retention (`retention-recheck`). A failed
+transfer prevents either automatic cleanup or remote retention and prevents
+advancing the completed cursor. Previously verified files remain intact.
+
+The sync command returns exit status 1 after reporting failed actions. Bounded
+watch reports each run and returns 1 if any run recorded a failure; ordinary
+recoverable failures are retried on later passes. An unconfirmed remote
+deletion stops watch and prevents further retention in that pass. Inspect the
+remote library before starting another run. The deletion itself is not retried.
+A completion reason without any failed actions is reported independently of
+the exit status.
+
 ### Adopt an existing mirror
 
 Use the original destination and folder structure. By default, adoption only

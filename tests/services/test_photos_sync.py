@@ -1794,10 +1794,14 @@ def test_xmp_sidecar_unrelated_link_error_propagates() -> None:
                     asset_record=asset._asset_record,
                     dry_run=False,
                 )
-            result = _sync_case(
-                destination, [asset], "2", xmp_sidecar=True, keep_icloud_recent_days=0
-            )
-        assert any(item.reason == "local-metadata-failed" for item in result.items)
+            with pytest.raises(OSError, match="No space left"):
+                _sync_case(
+                    destination,
+                    [asset],
+                    "2",
+                    xmp_sidecar=True,
+                    keep_icloud_recent_days=0,
+                )
         assert not asset.deleted
         assert (destination / "a.jpg").read_bytes() == b"a:original"
         assert not (destination / "a.jpg.xmp").exists()

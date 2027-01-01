@@ -264,8 +264,8 @@ def test_run_photo_sync_until_found_stops_on_current_resource() -> None:
     assert second.items[0].reason == "already-current"
 
 
-def test_run_photo_sync_skips_missing_download_data() -> None:
-    """A missing download payload should be recorded as a skipped resource."""
+def test_run_photo_sync_reports_missing_download_data() -> None:
+    """A missing download payload should be recorded as a failed resource."""
 
     service = _service()
 
@@ -281,7 +281,9 @@ def test_run_photo_sync_skips_missing_download_data() -> None:
             ),
         )
 
-    assert result.skipped_count == 1
+    assert result.failed_count == 1
+    assert result.skipped_count == 0
+    assert not result.complete
     assert result.items[0].reason == "missing-download-data"
 
 

@@ -48,6 +48,10 @@ class PhotosApiError(PhotosServiceException):
         self.status = status
 
 
+class PhotosTransferError(PhotosApiError):
+    """Invalid or interrupted response for an individual media resource."""
+
+
 class PhotosZoneNotFoundError(PhotosApiError):
     """The Photos zone does not exist for this account.
 

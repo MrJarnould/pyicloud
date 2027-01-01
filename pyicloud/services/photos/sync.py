@@ -17,15 +17,36 @@ from pathlib import Path, PurePosixPath
 import re
 import tempfile
 import time
-from typing import Any, cast
+from typing import Any, TypeGuard, cast
 import unicodedata
+
+from requests.exceptions import (
+    ChunkedEncodingError,
+    ContentDecodingError,
+    ProxyError,
+    RequestException,
+    SSLError,
+    Timeout,
+)
+from requests.exceptions import ConnectionError as RequestConnectionError
+
+from pyicloud.common.cloudkit.errors import status_of
+from pyicloud.exceptions import (
+    PyiCloudAPIResponseException,
+    PyiCloudConnectionException,
+)
 
 from ._dates import _date_bound_utc
 from .constants import (
     legacy_shared_stream_unsupported_message,
     unsupported_shared_library_album_message,
 )
-from .exceptions import PhotosServiceException
+from .exceptions import (
+    PhotosApiError,
+    PhotosServiceException,
+    PhotosTransferError,
+    PhotosZoneNotFoundError,
+)
 from .materialize import (
     apply_align_raw_policy,
     has_exportable_xmp,
@@ -195,6 +216,9 @@ class PhotoSyncResult:
     items: list[PhotoSyncItem] = field(default_factory=list)
 
     exported_count: int = 0
+    failed_count: int = 0
+    complete: bool = True
+    completion_reason: str | None = None
 
     def as_dict(self) -> dict[str, Any]:
         """Return a JSON-friendly summary payload."""
@@ -211,6 +235,9 @@ class PhotoSyncResult:
             "deleted_count": self.deleted_count,
             "listed_count": self.listed_count,
             "exported_count": self.exported_count,
+            "failed_count": self.failed_count,
+            "complete": self.complete,
+            "completion_reason": self.completion_reason,
             "items": [item.as_dict() for item in self.items],
         }
 
@@ -232,7 +259,10 @@ def watch_photo_sync(
 
     completed = 0
     while iterations is None or completed < iterations:
-        yield run_photo_sync(service, options)
+        result = run_photo_sync(service, options)
+        yield result
+        if result.completion_reason == "remote-deletion-uncertain":
+            return
         completed += 1
         if iterations is not None and completed >= iterations:
             return
@@ -315,6 +345,14 @@ def validate_photo_sync_options(options: PhotoSyncOptions) -> None:
         raise PhotosServiceException(
             "--keep-icloud-recent-days cannot be combined with --until-found."
         )
+
+
+@dataclass(slots=True)
+class _RetentionCandidate:
+    asset: Any
+    entries: list[SyncedPhotoResource]
+    expected: int
+    refreshes: int
 
 
 def run_photo_sync(  # noqa: S3776
@@ -407,10 +445,8 @@ def run_photo_sync(  # noqa: S3776
 
         incomplete: list[str] = []
         assets = _iter_sync_assets(service, selected_library, options, incomplete)
-        # Remote retention acts inside the loop. Validate the entire listing first.
-        if options.keep_icloud_recent_days is not None:
-            assets = iter(list(assets))
         lower, upper = _date_bound_utc(options.since), _date_bound_utc(options.until)
+        pending: list[_RetentionCandidate] = []
         for asset in assets:
             present_assets.add(asset.id)
             if not _matches_asset(asset, options):
@@ -443,6 +479,10 @@ def run_photo_sync(  # noqa: S3776
                     continue
             if options.xmp_only:
                 _export_sidecar(asset, options, result, reserved_paths)
+                if result.items[-1].action in {"skipped", "failed"} and (
+                    result.items[-1].reason != "already-current"
+                ):
+                    sync_complete = False
                 continue
             refreshes_before = getattr(asset, "_download_refreshes", 0)
             resources = _select_resources(asset, options)
@@ -511,24 +551,22 @@ def run_photo_sync(  # noqa: S3776
                     not manifest.checksum or token != manifest.file_checksum
                 )
                 if current and manifest is not None and needs_revision and not preview:
-                    data = _download_source(asset, resource_key, options)
-                    if data is None or not _valid_download(data, resource):
-                        _record_skip(
-                            result,
-                            asset.id,
-                            resource_key,
-                            relative_path,
-                            "unverified-remote-revision",
+                    try:
+                        data = _checked_download(asset, resource, resource_key, options)
+                        if data is None or not _valid_download(data, resource):
+                            raise _DownloadFailure("unverified-remote-revision")
+                        if isinstance(data, bytes):
+                            revision = hashlib.sha256(data).hexdigest()
+                        else:
+                            revision = _stream_digest(data)
+                            data = None
+                    except _DownloadFailure as exc:
+                        _record_failure(
+                            result, asset.id, resource_key, relative_path, str(exc)
                         )
                         sync_complete = False
                         asset_ready_for_delete = False
                         continue
-                    if isinstance(data, bytes):
-                        revision = hashlib.sha256(data).hexdigest()
-                    else:
-                        # An unversioned change needs a fresh transfer for publication.
-                        revision = _stream_digest(data)
-                        data = None
                     current = revision == (
                         manifest.source_digest
                         or (manifest.local_digest if not manifest.edited else None)
@@ -602,25 +640,15 @@ def run_photo_sync(  # noqa: S3776
                     result.listed_count += 1
                     continue
 
-                if data is None:
-                    data = _download_source(asset, resource_key, options)
-                if data is None or not _valid_download(data, resource):
-                    sync_complete = False
-                    asset_ready_for_delete = False
-                    result.items.append(
-                        PhotoSyncItem(
-                            asset_id=asset.id,
-                            resource_key=resource_key,
-                            path=relative_path,
-                            action="skipped",
-                            reason="missing-download-data"
-                            if data is None
-                            else "invalid-download-size",
-                        )
-                    )
-                    result.skipped_count += 1
-                    continue
                 try:
+                    if data is None:
+                        data = _checked_download(asset, resource, resource_key, options)
+                    if data is None or not _valid_download(data, resource):
+                        raise _DownloadFailure(
+                            "missing-download-data"
+                            if data is None
+                            else "invalid-download-size"
+                        )
                     digest, edited, identity, source_digest = _atomic_write_bytes(
                         target_path,
                         data,
@@ -628,19 +656,20 @@ def run_photo_sync(  # noqa: S3776
                         if options.set_exif_datetime
                         else None,
                     )
-                except OSError:
+                except (_DownloadFailure, OSError) as exc:
+                    if isinstance(exc, OSError):
+                        _raise_global_io_error(exc)
+                    _record_failure(
+                        result,
+                        asset.id,
+                        resource_key,
+                        relative_path,
+                        str(exc)
+                        if isinstance(exc, _DownloadFailure)
+                        else "local-write-failed",
+                    )
                     sync_complete = False
                     asset_ready_for_delete = False
-                    result.items.append(
-                        PhotoSyncItem(
-                            asset.id,
-                            resource_key,
-                            relative_path,
-                            "skipped",
-                            "local-write-failed",
-                        )
-                    )
-                    result.skipped_count += 1
                     continue
                 entry = SyncedPhotoResource(
                     asset_id=asset.id,
@@ -735,50 +764,11 @@ def run_photo_sync(  # noqa: S3776
                             )
                         )
                         result.listed_count += 1
-                elif options.xmp_sidecar and any(
-                    not verified_xmp_sidecar(
-                        options.directory / entry.relative_path,
-                        getattr(asset, "_asset_record", None),
-                    )
-                    for entry in confirmed
-                    if not entry.resource_key.endswith("_video")
-                ):
-                    sync_complete = False
-                    _record_skip(
-                        result, asset.id, "remote", asset.filename, "unverified-xmp"
-                    )
-                elif _protect_archive(
-                    options.directory,
-                    state,
-                    registry,
-                    scope,
-                    confirmed,
-                    len(resources),
-                    new_parents,
-                ):
-                    sync_complete = False
-                    if (
-                        getattr(asset, "_download_refreshes", 0) == refreshes_before
-                        and asset.delete()
-                    ):
-                        result.items.append(
-                            PhotoSyncItem(
-                                asset.id,
-                                "remote",
-                                asset_paths[0],
-                                "deleted",
-                                "keep-icloud-recent-days",
-                            )
-                        )
-                        result.deleted_count += 1
                 else:
-                    sync_complete = False
-                    _record_skip(
-                        result,
-                        asset.id,
-                        "remote",
-                        asset.filename,
-                        "unverified-originals",
+                    pending.append(
+                        _RetentionCandidate(
+                            asset, confirmed, len(resources), refreshes_before
+                        )
                     )
             if options.until_found is not None:
                 if (
@@ -790,13 +780,81 @@ def run_photo_sync(  # noqa: S3776
                 else:
                     consecutive_seen = 0
                 if consecutive_seen >= options.until_found:
+                    if sync_complete:
+                        result.completion_reason = "until-found"
                     sync_complete = False
                     break
 
         for name in incomplete:
             sync_complete = False
             _record_skip(result, "", "album", name, "incomplete-album-scan")
-        if sync_complete and _sync_cursor(selected_library, service) != current_cursor:
+        if sync_complete:
+            if not current_cursor:
+                sync_complete = False
+                result.completion_reason = "missing-cursor"
+            elif _sync_cursor(selected_library, service) != current_cursor:
+                sync_complete = False
+                result.completion_reason = "inventory-changed"
+        if pending:
+            for candidate in pending:
+                asset = candidate.asset
+                if not sync_complete or not current_cursor:
+                    _record_skip(
+                        result, asset.id, "remote", asset.filename, "unstable-inventory"
+                    )
+                    continue
+                if not _verify_archive(
+                    candidate, options, state, registry, scope, new_parents, result
+                ):
+                    sync_complete = False
+                    continue
+                # A previous removal can also advance the zone. Do not adopt a
+                # new cursor without a fresh inventory.
+                if _sync_cursor(selected_library, service) != current_cursor:
+                    sync_complete = False
+                    _record_skip(
+                        result, asset.id, "remote", asset.filename, "unstable-inventory"
+                    )
+                    continue
+                if not _unchanged_archive(candidate, options):
+                    sync_complete = False
+                    _record_skip(
+                        result, asset.id, "remote", asset.filename, "archive-changed"
+                    )
+                    continue
+                try:
+                    deleted = asset.delete()
+                except (
+                    PhotosApiError,
+                    PyiCloudAPIResponseException,
+                    *_REQUEST_ERRORS,
+                ) as exc:
+                    if not _uncertain_removal(exc):
+                        raise
+                    deleted = False
+                if not deleted:
+                    _record_failure(
+                        result,
+                        asset.id,
+                        "remote",
+                        asset.filename,
+                        "remote-deletion-unconfirmed",
+                    )
+                    result.completion_reason = "remote-deletion-uncertain"
+                    sync_complete = False
+                    continue
+                result.items.append(
+                    PhotoSyncItem(
+                        asset.id,
+                        "remote",
+                        candidate.entries[0].relative_path,
+                        "deleted",
+                        "keep-icloud-recent-days",
+                    )
+                )
+                result.deleted_count += 1
+            if sync_complete:
+                result.completion_reason = "retention-recheck"
             sync_complete = False
         if (
             options.auto_delete
@@ -816,12 +874,16 @@ def run_photo_sync(  # noqa: S3776
 
         if (
             sync_complete
+            and not result.failed_count
             and not preview
             and options.until_found is None
             and not options.xmp_only
         ):
             state.set_sync_cursor(current_cursor)
 
+    result.complete = sync_complete and not result.failed_count
+    if not result.complete and result.completion_reason is None:
+        result.completion_reason = "incomplete-work"
     return result
 
 
@@ -1017,8 +1079,10 @@ def _export_sidecar(
         if not verified_xmp_sidecar(path, record):
             _record_skip(result, asset.id, "xmp", name, "xmp-conflict")
             return
-    except (PhotosServiceException, OSError, ValueError, OverflowError):
-        _record_skip(result, asset.id, "xmp", name, "xmp-export-failed")
+    except (PhotosServiceException, OSError, ValueError, OverflowError) as exc:
+        if isinstance(exc, OSError):
+            _raise_global_io_error(exc)
+        _record_failure(result, asset.id, "xmp", name, "xmp-export-failed")
         return
     result.items.append(PhotoSyncItem(asset.id, "xmp", name, "exported"))
     result.exported_count += 1
@@ -1262,6 +1326,101 @@ def _download_source(
     return cast(bytes | None, asset.download(version=key))
 
 
+class _DownloadFailure(Exception):
+    """Safe, machine-readable reason for one failed rendition."""
+
+
+_REQUEST_ERRORS = (
+    ChunkedEncodingError,
+    RequestConnectionError,
+    ContentDecodingError,
+    Timeout,
+)
+
+
+def _plain_api_error(exc: Exception) -> TypeGuard[PyiCloudAPIResponseException]:
+    """Accept raw responses, excluding subclasses representing account state."""
+    # pylint: disable-next=unidiomatic-typecheck
+    return type(exc) is PyiCloudAPIResponseException
+
+
+def _download_failure_reason(exc: Exception) -> str | None:
+    """Isolate resource failures, not account, zone, TLS or programming errors."""
+    if isinstance(exc, (ProxyError, SSLError, PhotosZoneNotFoundError)) or isinstance(
+        exc.__cause__, (ProxyError, SSLError)
+    ):
+        return None
+    if isinstance(exc, PhotosTransferError):
+        return "download-response-invalid"
+    if isinstance(exc, (PyiCloudConnectionException, *_REQUEST_ERRORS)):
+        return "download-interrupted"
+    status = (
+        exc.status
+        if isinstance(exc, PhotosApiError)
+        else status_of(exc)
+        if _plain_api_error(exc)
+        else None
+    )
+    if status in {404, 410}:
+        return "download-unavailable"
+    if status in {408, 416} or (status is not None and 500 <= status < 600):
+        return "download-interrupted"
+    return None
+
+
+def _uncertain_removal(exc: Exception) -> bool:
+    if isinstance(exc, PhotosApiError) and not isinstance(exc, PhotosZoneNotFoundError):
+        return exc.status not in {401, 403, 429}
+    if _plain_api_error(exc):
+        return status_of(exc) not in {401, 403, 429}
+    return _download_failure_reason(exc) is not None
+
+
+def _translate_download_failure(exc: Exception) -> _DownloadFailure:
+    reason = _download_failure_reason(exc)
+    if reason is None:
+        raise exc
+    return _DownloadFailure(reason)
+
+
+def _checked_chunks(chunks: Generator[bytes], size: int | None) -> Generator[bytes]:
+    count = 0
+    try:
+        with closing(chunks):
+            for chunk in chunks:
+                count += len(chunk)
+                if size is not None and count > size:
+                    raise _DownloadFailure("invalid-download-size")
+                yield chunk
+    except (PhotosApiError, PyiCloudAPIResponseException, *_REQUEST_ERRORS) as exc:
+        raise _translate_download_failure(exc) from None
+    if not count or (size is not None and count != size):
+        raise _DownloadFailure("invalid-download-size")
+
+
+def _checked_download(
+    asset: Any, resource: PhotoResource, key: str, options: PhotoSyncOptions
+) -> bytes | Generator[bytes] | None:
+    try:
+        data = _download_source(asset, key, options)
+    except (PhotosApiError, PyiCloudAPIResponseException, *_REQUEST_ERRORS) as exc:
+        raise _translate_download_failure(exc) from None
+    return _checked_chunks(data, resource.size) if isinstance(data, Generator) else data
+
+
+def _raise_global_io_error(exc: OSError) -> None:
+    """Stop when the destination or process cannot safely accept further writes."""
+    if isinstance(exc, RequestException) or exc.errno in {
+        errno.ENOSPC,
+        getattr(errno, "EDQUOT", -1),
+        errno.EROFS,
+        errno.EIO,
+        errno.EMFILE,
+        errno.ENFILE,
+    }:
+        raise exc
+
+
 def _stream_digest(chunks: Generator[bytes], handle: Any = None) -> str:
     digest = hashlib.sha256()
     with closing(chunks):
@@ -1419,6 +1578,10 @@ def _archival_selection(
         "sidecar",
     }.intersection(asset.resources):
         return False
+    for _, resource in resources:
+        token = getattr(resource, "file_checksum", None)
+        if token is not None and token != getattr(resource, "checksum", None):
+            return False
     required = {"original"}
     if (
         getattr(asset, "is_live_photo", False)
@@ -1440,6 +1603,13 @@ def _record_skip(
 ) -> None:
     result.items.append(PhotoSyncItem(asset_id, resource_key, path, "skipped", reason))
     result.skipped_count += 1
+
+
+def _record_failure(
+    result: PhotoSyncResult, asset_id: str, resource_key: str, path: str, reason: str
+) -> None:
+    result.items.append(PhotoSyncItem(asset_id, resource_key, path, "failed", reason))
+    result.failed_count += 1
 
 
 def _valid_download(
@@ -1467,8 +1637,9 @@ def _try_local_metadata(
             target_path=target_path,
             options=options,
         )
-    except OSError:
-        _record_skip(
+    except OSError as exc:
+        _raise_global_io_error(exc)
+        _record_failure(
             result, asset.id, resource_key, relative_path, "local-metadata-failed"
         )
         return False
@@ -1597,7 +1768,7 @@ def _cleanup_stale(
         result.listed_count += 1
         return
     if exists and not _quarantine_remove(path, stale, claim):
-        _record_skip(
+        _record_failure(
             result,
             stale.asset_id,
             stale.resource_key,
@@ -1668,6 +1839,68 @@ def _missing_parents(directory: Path) -> set[Path]:
         parent = parent.parent
         parents.add(parent)
     return parents
+
+
+def _unchanged_archive(
+    candidate: _RetentionCandidate, options: PhotoSyncOptions
+) -> bool:
+    """Close the local verification gap during the last remote cursor read."""
+    asset = candidate.asset
+    if getattr(asset, "_download_refreshes", 0) != candidate.refreshes:
+        return False
+    try:
+        for entry in candidate.entries:
+            path = _safe_target_path(options.directory, entry.relative_path)
+            if _file_identity(path) != entry.file_identity:
+                return False
+            if (
+                options.xmp_sidecar
+                and not entry.resource_key.endswith("_video")
+                and not verified_xmp_sidecar(
+                    path, getattr(asset, "_asset_record", None)
+                )
+            ):
+                return False
+    except (OSError, PhotosServiceException):
+        return False
+    return True
+
+
+def _verify_archive(
+    candidate: _RetentionCandidate,
+    options: PhotoSyncOptions,
+    state: PhotoSyncState,
+    registry: PhotoSyncState,
+    scope: str,
+    new_parents: set[Path],
+    result: PhotoSyncResult,
+) -> bool:
+    """Revalidate the archive after the entire scan and before remote removal."""
+    asset = candidate.asset
+    if options.xmp_sidecar and any(
+        not verified_xmp_sidecar(
+            _safe_target_path(options.directory, entry.relative_path),
+            getattr(asset, "_asset_record", None),
+        )
+        for entry in candidate.entries
+        if not entry.resource_key.endswith("_video")
+    ):
+        _record_skip(result, asset.id, "remote", asset.filename, "unverified-xmp")
+        return False
+    if getattr(
+        asset, "_download_refreshes", 0
+    ) != candidate.refreshes or not _protect_archive(
+        options.directory,
+        state,
+        registry,
+        scope,
+        candidate.entries,
+        candidate.expected,
+        new_parents,
+    ):
+        _record_skip(result, asset.id, "remote", asset.filename, "unverified-originals")
+        return False
+    return True
 
 
 def _protect_archive(

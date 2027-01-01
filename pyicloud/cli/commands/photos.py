@@ -271,6 +271,9 @@ def _render_photo_sync_result(
                 ("Albums", ", ".join(payload["albums"]) or "(all photos)"),
                 ("Sync Cursor", payload["sync_cursor"] or ""),
                 ("Short Circuited", payload["short_circuited"]),
+                ("Complete", payload.get("complete", True)),
+                ("Completion Reason", payload.get("completion_reason") or ""),
+                ("Failed", payload.get("failed_count", 0)),
                 ("Downloaded", payload["downloaded_count"]),
                 ("Skipped", payload["skipped_count"]),
                 ("Deleted", payload["deleted_count"]),
@@ -283,7 +286,7 @@ def _render_photo_sync_result(
         if item["action"] == "skipped" and item.get("reason") == "already-current":
             continue
         description = f"{item['action']}: {item['path']}"
-        if item["action"] in {"would-delete", "deleted", "skipped"}:
+        if item["action"] in {"would-delete", "deleted", "skipped", "failed"}:
             scope = "remote" if item["resource_key"] == "remote" else "local"
             description += f" ({scope}, {item.get('reason') or 'unspecified'})"
         state.console.print(description)
@@ -1129,12 +1132,13 @@ def photos_sync(
     payload = normalize_photo_sync_result(sync_result)
     if state.json_output:
         state.write_json(payload)
-        return
-    if only_print_filenames:
+    elif only_print_filenames:
         for item in payload["items"]:
             state.console.print(item["path"])
-        return
-    _render_photo_sync_result(state, payload, title="Photo Sync")
+    else:
+        _render_photo_sync_result(state, payload, title="Photo Sync")
+    if payload["failed_count"]:
+        raise typer.Exit(code=1)
 
 
 @app.command("watch")
@@ -1363,6 +1367,8 @@ def photos_watch(  # noqa: S3776
                     iterations=iterations,
                 ):
                     state.console.print(to_json_string(payload))
+                    if payload["completion_reason"] == "remote-deletion-uncertain":
+                        raise typer.Exit(code=1)
                 return
             payloads = list(
                 _iter_photo_watch_results(
@@ -1374,9 +1380,12 @@ def photos_watch(  # noqa: S3776
                 )
             )
             state.write_json(payloads)
+            if any(payload["failed_count"] for payload in payloads):
+                raise typer.Exit(code=1)
             return
 
         completed_iterations = 0
+        had_failures = False
         while iterations is None or completed_iterations < iterations:
             next_iteration = completed_iterations + 1
             if completed_iterations > 0:
@@ -1402,6 +1411,7 @@ def photos_watch(  # noqa: S3776
             completed_iterations += 1
             payload = normalize_photo_sync_result(sync_result)
             payload["iteration"] = completed_iterations
+            had_failures |= bool(payload["failed_count"])
             if only_print_filenames:
                 if iterations is None or (iterations and iterations > 1):
                     state.console.print(f"run {payload['iteration']}")
@@ -1413,6 +1423,10 @@ def photos_watch(  # noqa: S3776
                     payload,
                     title=f"Photo Watch Run {payload['iteration']}",
                 )
+            if payload["completion_reason"] == "remote-deletion-uncertain":
+                break
+        if had_failures:
+            raise typer.Exit(code=1)
     except PhotosServiceException as err:
         raise CLIAbort(str(err)) from err
     except KeyboardInterrupt as err:

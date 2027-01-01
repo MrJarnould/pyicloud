@@ -63,6 +63,7 @@ from pyicloud.services.notes.models.write import (
 from pyicloud.services.notes.service import NoteLockedError, NoteNotFound
 from pyicloud.services.photos import (
     AdoptionItem,
+    PhotosApiError,
     PhotosServiceException,
     PhotoSyncOptions,
     PhotoSyncResult,
@@ -5976,8 +5977,9 @@ def test_photos_sync_command_accepts_downloader_materialization_flags() -> None:
         "0",
     )
 
-    assert result.exit_code == 0
+    assert result.exit_code == 1
     assert "Photo Sync" in result.stdout
+    assert "local-write-failed" in result.stdout
 
 
 def test_photos_sync_cursor_missing_library() -> None:
@@ -7717,3 +7719,91 @@ def test_photos_adopt_cli() -> None:
         assert adopt.call_args.kwargs == {"apply": True}
         adopt.side_effect = PhotosServiceException("Incomplete inventory")
         assert _invoke(api, *command).exit_code != 0
+
+
+@pytest.mark.parametrize("output_format", ["text", "json"])
+def test_photos_sync_partial_failure_cli(output_format: str) -> None:
+    """Emit complete failure details before returning a nonzero exit status."""
+    with (
+        _review_temp() as folder,
+        patch.object(
+            FakePhoto, "download", side_effect=PhotosApiError("secret", status=503)
+        ),
+    ):
+        result = _invoke(
+            FakeAPI(),
+            "photos",
+            "sync",
+            "--directory",
+            str(folder),
+            output_format=output_format,
+        )
+        assert result.exit_code == 1
+        assert "download-interrupted" in result.stdout
+        assert "secret" not in result.stdout
+        if output_format == "json":
+            payload = json.loads(result.stdout)
+            assert not payload["complete"] and payload["failed_count"] == 1
+
+
+@pytest.mark.parametrize("output_format", ["text", "json"])
+def test_photos_watch_partial_failure_cli(output_format: str) -> None:
+    """Bounded watch reports a failure but still attempts the next iteration."""
+    with (
+        _review_temp() as folder,
+        patch.object(
+            FakePhoto, "download", side_effect=PhotosApiError("secret", status=503)
+        ),
+        patch("pyicloud.cli.commands.photos.time.sleep"),
+    ):
+        result = _invoke(
+            FakeAPI(),
+            "photos",
+            "watch",
+            "--directory",
+            str(folder),
+            "--interval",
+            "1",
+            "--iterations",
+            "2",
+            output_format=output_format,
+        )
+        assert result.exit_code == 1
+        if output_format == "json":
+            payloads = json.loads(result.stdout)
+            assert len(payloads) == 2 and all(row["failed_count"] for row in payloads)
+        else:
+            assert "Photo Watch Run 2" in result.stdout
+
+
+@pytest.mark.parametrize("output_format", ["text", "json"])
+def test_photos_watch_stops_on_uncertain_mutation_cli(output_format: str) -> None:
+    """An unconfirmed mutation stops an unbounded watch without waiting."""
+    with _review_temp() as folder:
+        api = FakeAPI()
+        result = PhotoSyncResult(str(folder), "state", "root", [])
+        result.complete = False
+        result.failed_count = 1
+        result.completion_reason = "remote-deletion-uncertain"
+        with (
+            patch.object(api.photos, "sync", return_value=result) as sync,
+            patch.object(api.photos, "watch", return_value=iter([result])) as watch,
+            patch("pyicloud.cli.commands.photos.time.sleep") as sleep,
+        ):
+            response = _invoke(
+                api,
+                "photos",
+                "watch",
+                "--directory",
+                str(folder),
+                "--interval",
+                "1",
+                output_format=output_format,
+            )
+        assert response.exit_code == 1
+        assert "remote-deletion-uncertain" in response.stdout
+        sleep.assert_not_called()
+        if output_format == "json":
+            watch.assert_called_once()
+        else:
+            sync.assert_called_once()

@@ -15,11 +15,24 @@ from typing import Any, BinaryIO
 from urllib.parse import unquote, urlsplit
 
 from requests import Response
-from requests.exceptions import RequestException
+from requests.exceptions import (
+    ChunkedEncodingError,
+    ContentDecodingError,
+    ProxyError,
+    RequestException,
+    SSLError,
+    Timeout,
+)
+from requests.exceptions import ConnectionError as RequestConnectionError
 
 from pyicloud.session import PyiCloudSession
 
-from .exceptions import PhotosApiError, PhotosAuthError, PhotosRateLimited
+from .exceptions import (
+    PhotosApiError,
+    PhotosAuthError,
+    PhotosRateLimited,
+    PhotosTransferError,
+)
 from .models import PhotoResource
 
 _BLOCK = 65536
@@ -132,32 +145,32 @@ def _saved(path: Path | None, total: int) -> Generator[tuple[BinaryIO | None, in
 def _length(response: Response, offset: int, total: int | None) -> int:
     headers = response.headers
     if headers.get("Content-Encoding", "identity").strip().lower() != "identity":
-        raise PhotosApiError("Encoded Photos response.")
+        raise PhotosTransferError("Encoded Photos response.")
     length = headers.get("Content-Length")
     transfer = headers.get("Transfer-Encoding")
     if transfer is not None and (
         length is not None or transfer.strip().lower() != "chunked"
     ):
-        raise PhotosApiError("Conflicting Photos response framing.")
+        raise PhotosTransferError("Conflicting Photos response framing.")
     if length is not None:
         if not length.isascii() or not length.isdecimal() or len(length) > 20:
-            raise PhotosApiError("Invalid Photos content length.")
+            raise PhotosTransferError("Invalid Photos content length.")
         if total is None:
             total = int(length)
         if int(length) != total - offset:
-            raise PhotosApiError("Photos content length mismatch.")
+            raise PhotosTransferError("Photos content length mismatch.")
     if not total or total <= offset:
-        raise PhotosApiError("Missing or invalid Photos download size.")
+        raise PhotosTransferError("Missing or invalid Photos download size.")
     expected = f"bytes {offset}-{total - 1}/{total}" if offset else None
     if (
         response.status_code != (206 if offset else 200)
         or headers.get("Content-Range") != expected
     ):
-        raise PhotosApiError("Unexpected Photos response range.")
+        raise PhotosTransferError("Unexpected Photos response range.")
     return total
 
 
-class _Incomplete(PhotosApiError):
+class _Incomplete(PhotosTransferError):
     """The transfer stopped before the advertised length."""
 
 
@@ -183,7 +196,7 @@ def _body(
             continue
         offset += len(chunk)
         if offset > total:
-            raise PhotosApiError("Photos download exceeded its expected size.")
+            raise PhotosTransferError("Photos download exceeded its expected size.")
         yield chunk
     if offset != total:
         raise _Incomplete("Incomplete Photos download.")
@@ -273,5 +286,14 @@ def stream(
                 yield from chunks
             else:
                 yield from _cache(chunks, path, resource.size or 0)
+    except (ProxyError, SSLError):
+        raise PhotosApiError("Photos secure connection failed.") from None
+    except (
+        ChunkedEncodingError,
+        RequestConnectionError,
+        ContentDecodingError,
+        Timeout,
+    ):
+        raise PhotosTransferError("Photos transfer interrupted.") from None
     except RequestException:
-        raise PhotosApiError("Photos transfer interrupted.") from None
+        raise PhotosApiError("Photos transfer request failed.") from None

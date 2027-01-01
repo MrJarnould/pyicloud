@@ -10,6 +10,8 @@ Releases from `2.0.0b6` up to `2.7.0` follow [Semantic Versioning](https://semve
 
 ### Added
 
+- Report Photos sync completion and per-resource failures in SDK and CLI results.
+
 - Verify existing Photos mirror files and optionally adopt matching originals as protected archive entries.
 
 - Report or move verified local Shared Library files into recovery and restore them offline.
@@ -28,6 +30,8 @@ Releases from `2.0.0b6` up to `2.7.0` follow [Semantic Versioning](https://semve
   `--overwrite` to replace a regular file after successful verification.
 
 ### Fixed
+
+- Continue independent Photos transfers after recoverable errors and defer retention until the inventory is verified. Stop watch after an unconfirmed remote deletion.
 
 - Bind Shared Library recovery to the original CloudKit database and zone owner.
 
