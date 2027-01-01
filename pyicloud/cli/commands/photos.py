@@ -43,6 +43,7 @@ from pyicloud.services.photos import (
     PhotosSharedAlbumCopyError,
     PhotoSyncOptions,
 )
+from pyicloud.services.photos._sync_status import sync_succeeded
 from pyicloud.services.photos.adoption import adopt_photo_mirror
 from pyicloud.services.photos.constants import (
     legacy_shared_stream_unsupported_message,
@@ -272,6 +273,8 @@ def _render_photo_sync_result(
                 ("Sync Cursor", payload["sync_cursor"] or ""),
                 ("Short Circuited", payload["short_circuited"]),
                 ("Complete", payload.get("complete", True)),
+                ("Status", payload.get("status", "complete")),
+                ("Cursor Committed", payload.get("cursor_committed", False)),
                 ("Completion Reason", payload.get("completion_reason") or ""),
                 ("Failed", payload.get("failed_count", 0)),
                 ("Downloaded", payload["downloaded_count"]),
@@ -282,6 +285,12 @@ def _render_photo_sync_result(
             ],
         )
     )
+    for issue in payload.get("incomplete_albums", []):
+        state.console.print(
+            f"Incomplete album {issue['name']}: expected {issue['expected_count']}, "
+            f"observed {issue['observed_count']}.",
+            markup=False,
+        )
     for item in payload["items"]:
         if item["action"] == "skipped" and item.get("reason") == "already-current":
             continue
@@ -325,6 +334,32 @@ def _iter_photo_watch_results(
         payload = normalize_photo_sync_result(sync_result)
         payload["iteration"] = run_number
         yield payload
+
+
+def _write_photo_watch_json(
+    state: Any, payloads: Iterator[dict[str, Any]], iterations: int | None
+) -> None:
+    """Emit every completed watch iteration and aggregate terminal outcomes."""
+    records: list[dict[str, Any]] = []
+    completed = 0
+    unsuccessful = False
+    try:
+        for payload in payloads:
+            completed += 1
+            if iterations is None:
+                state.console.print(to_json_string(payload))
+            else:
+                records.append(payload)
+            unsuccessful |= not sync_succeeded(payload["status"])
+            if payload["status"] == "uncertain" or (
+                iterations is not None and completed >= iterations
+            ):
+                break
+    finally:
+        if iterations is not None:
+            state.write_json(records)
+    if unsuccessful or (iterations is not None and completed < iterations):
+        raise typer.Exit(code=1)
 
 
 def _print_photo_watch_start(
@@ -1137,7 +1172,7 @@ def photos_sync(
             state.console.print(item["path"])
     else:
         _render_photo_sync_result(state, payload, title="Photo Sync")
-    if payload["failed_count"]:
+    if not sync_succeeded(payload["status"]):
         raise typer.Exit(code=1)
 
 
@@ -1358,34 +1393,21 @@ def photos_watch(  # noqa: S3776
     )
     try:
         if state.json_output:
-            if iterations is None:
-                for payload in _iter_photo_watch_results(
-                    api=api,
-                    photos=photos,
-                    options=options,
-                    interval_seconds=interval,
-                    iterations=iterations,
-                ):
-                    state.console.print(to_json_string(payload))
-                    if payload["completion_reason"] == "remote-deletion-uncertain":
-                        raise typer.Exit(code=1)
-                return
-            payloads = list(
+            _write_photo_watch_json(
+                state,
                 _iter_photo_watch_results(
                     api=api,
                     photos=photos,
                     options=options,
                     interval_seconds=interval,
                     iterations=iterations,
-                )
+                ),
+                iterations,
             )
-            state.write_json(payloads)
-            if any(payload["failed_count"] for payload in payloads):
-                raise typer.Exit(code=1)
             return
 
         completed_iterations = 0
-        had_failures = False
+        had_unsuccessful = False
         while iterations is None or completed_iterations < iterations:
             next_iteration = completed_iterations + 1
             if completed_iterations > 0:
@@ -1411,7 +1433,7 @@ def photos_watch(  # noqa: S3776
             completed_iterations += 1
             payload = normalize_photo_sync_result(sync_result)
             payload["iteration"] = completed_iterations
-            had_failures |= bool(payload["failed_count"])
+            had_unsuccessful |= not sync_succeeded(payload["status"])
             if only_print_filenames:
                 if iterations is None or (iterations and iterations > 1):
                     state.console.print(f"run {payload['iteration']}")
@@ -1423,9 +1445,9 @@ def photos_watch(  # noqa: S3776
                     payload,
                     title=f"Photo Watch Run {payload['iteration']}",
                 )
-            if payload["completion_reason"] == "remote-deletion-uncertain":
+            if payload["status"] == "uncertain":
                 break
-        if had_failures:
+        if had_unsuccessful:
             raise typer.Exit(code=1)
     except PhotosServiceException as err:
         raise CLIAbort(str(err)) from err

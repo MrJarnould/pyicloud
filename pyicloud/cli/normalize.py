@@ -7,6 +7,7 @@ from typing import Any, cast
 
 from pyicloud.base import PyiCloudService
 from pyicloud.services.account import AccountService
+from pyicloud.services.photos._sync_status import sync_status
 
 MAX_NOTES_SEARCH_WINDOW = 5_000
 
@@ -243,6 +244,9 @@ def normalize_photo_sync_item(item: Any) -> dict[str, Any]:
 def normalize_photo_sync_result(result: Any) -> dict[str, Any]:
     """Normalize a photo sync result payload."""
 
+    complete = getattr(result, "complete", True)
+    reason = getattr(result, "completion_reason", None)
+    failed = getattr(result, "failed_count", 0)
     return {
         "directory": getattr(result, "directory", None),
         "state_path": getattr(result, "state_path", None),
@@ -250,9 +254,15 @@ def normalize_photo_sync_result(result: Any) -> dict[str, Any]:
         "albums": list(getattr(result, "albums", []) or []),
         "sync_cursor": getattr(result, "sync_cursor", None),
         "short_circuited": getattr(result, "short_circuited", False),
-        "complete": getattr(result, "complete", True),
-        "completion_reason": getattr(result, "completion_reason", None),
-        "failed_count": getattr(result, "failed_count", 0),
+        "complete": complete,
+        "completion_reason": reason,
+        "failed_count": failed,
+        "status": sync_status(complete, reason, failed),
+        "cursor_committed": getattr(result, "cursor_committed", False),
+        "preview": getattr(result, "preview", False),
+        "incomplete_albums": [
+            issue.as_dict() for issue in getattr(result, "incomplete_albums", [])
+        ],
         "downloaded_count": getattr(result, "downloaded_count", 0),
         "skipped_count": getattr(result, "skipped_count", 0),
         "deleted_count": getattr(result, "deleted_count", 0),

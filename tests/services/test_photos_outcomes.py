@@ -21,13 +21,16 @@ from pyicloud.services.photos import (
     run_photo_sync,
     watch_photo_sync,
 )
+from pyicloud.services.photos._sync_status import sync_status, sync_succeeded
 from pyicloud.services.photos.exceptions import (
     PhotosApiError,
     PhotosAuthError,
     PhotosRateLimited,
+    PhotosServiceException,
     PhotosTransferError,
     PhotosZoneNotFoundError,
 )
+from pyicloud.services.photos.models import PhotoResource
 from pyicloud.services.photos.state import SQLitePhotoSyncState
 from tests.services.test_photos_sync import (
     DummyAlbum,
@@ -221,6 +224,7 @@ def test_until_found_is_not_a_failure() -> None:
         run_photo_sync(service, options)
         result = run_photo_sync(service, options)
         assert result.completion_reason == "until-found"
+        assert result.status == "bounded" and not result.cursor_committed
         assert not result.complete and not result.failed_count
         _assert_uncommitted(options)
 
@@ -257,3 +261,189 @@ def test_cursor_change_is_reported() -> None:
             result = run_photo_sync(service, PhotoSyncOptions(folder))
         assert not result.complete and result.completion_reason == "inventory-changed"
         assert not result.failed_count
+
+
+@pytest.mark.parametrize("repeat", [False, True])
+def test_short_album_status_counts_distinct_assets(repeat: bool) -> None:
+    """Incomplete scans with no transfer failures cannot report success."""
+
+    class CountedAlbum(DummyAlbum):
+        """Album reporting more assets than were returned."""
+
+        def __len__(self) -> int:
+            return 2
+
+    with _review_temp() as folder:
+        asset = DummyAsset("a", "a.jpg")
+        album = CountedAlbum("all", [asset, asset] if repeat else [asset])
+        service = DummyService(album, cursor="stable")
+        options = PhotoSyncOptions(folder)
+        result = run_photo_sync(service, options)
+        assert result.status == "incomplete" and not result.failed_count
+        assert result.completion_reason == "incomplete-album-scan"
+        assert not result.cursor_committed
+        assert result.as_dict()["incomplete_albums"] == [
+            {
+                "name": "all",
+                "expected_count": 2,
+                "observed_count": 1,
+                "album_id": getattr(album, "id", None),
+            }
+        ]
+        assert result.downloaded_count == 1
+        _assert_uncommitted(options)
+
+
+@pytest.mark.parametrize("empty", [False, True])
+def test_complete_scan_cursor_and_preview(empty: bool) -> None:
+    """Healthy empty and nonempty scans succeed; previews never commit."""
+
+    class CountedAlbum(DummyAlbum):
+        """Album with an accurate count."""
+
+        def __len__(self) -> int:
+            return 0 if empty else 1
+
+    with _review_temp() as folder:
+        assets = [] if empty else [DummyAsset("a", "a.jpg")]
+        service = DummyService(CountedAlbum("all", assets), cursor="stable")
+        preview = run_photo_sync(service, PhotoSyncOptions(folder, dry_run=True))
+        assert preview.status == "complete" and preview.preview
+        assert not preview.cursor_committed and not preview.incomplete_albums
+        result = run_photo_sync(service, PhotoSyncOptions(folder))
+        assert result.status == "complete" and result.cursor_committed
+        assert not result.preview and not result.incomplete_albums
+        if not empty:
+            again = run_photo_sync(service, PhotoSyncOptions(folder))
+            assert again.status == "complete" and again.short_circuited
+            assert not again.cursor_committed
+
+
+def test_until_found_with_unstable_cursor_is_incomplete() -> None:
+    """An intentional early stop cannot hide an unstable inventory."""
+    with _review_temp() as folder:
+        asset = DummyAsset("a", "a.jpg")
+        service = DummyService(DummyAlbum("all", [asset]), cursor="stable")
+        options = PhotoSyncOptions(folder, until_found=1)
+        run_photo_sync(service, options)
+        with patch.object(
+            service.libraries["root"], "sync_cursor", side_effect=["start", "end"]
+        ):
+            result = run_photo_sync(service, options)
+        assert result.status == "incomplete"
+        assert result.completion_reason == "inventory-changed"
+        assert not result.cursor_committed
+        _assert_uncommitted(options)
+
+
+def test_allowed_quality_fallback_does_not_commit() -> None:
+    """A requested thumbnail can use a non-strict fallback without completing state."""
+    with _review_temp() as folder:
+        asset = DummyAsset("a", "a.jpg")
+        service = DummyService(DummyAlbum("all", [asset]), cursor="stable")
+        options = PhotoSyncOptions(folder, size="thumb")
+        result = run_photo_sync(service, options)
+        assert (
+            result.status == "deferred"
+            and result.completion_reason == "rendition-fallback"
+        )
+        assert not result.complete and not result.cursor_committed
+        _assert_uncommitted(options)
+
+
+@pytest.mark.parametrize(
+    ("complete", "reason", "failed", "expected"),
+    [
+        (True, None, 0, "complete"),
+        (False, "until-found", 0, "bounded"),
+        (True, "latest", 0, "bounded"),
+        (False, "latest", 0, "incomplete"),
+        (False, "retention-recheck", 0, "deferred"),
+        (True, "awaiting-second-scan", 0, "deferred"),
+        (True, "cleanup-deferred", 0, "deferred"),
+        (False, "awaiting-second-scan", 0, "incomplete"),
+        (False, "incomplete-work", 0, "incomplete"),
+        (False, "until-found", 1, "failed"),
+        (False, "remote-deletion-uncertain", 0, "uncertain"),
+        (False, "remote-deletion-uncertain", 1, "uncertain"),
+    ],
+)
+def test_sync_status_contract(
+    complete: bool, reason: str | None, failed: int, expected: str
+) -> None:
+    """Only policy-compliant outcomes are successful."""
+    status = sync_status(complete, reason, failed)
+    assert status == expected
+    assert sync_succeeded(status) == (expected in {"complete", "bounded", "deferred"})
+
+
+@pytest.mark.parametrize("xmp_only", [False, True])
+def test_unowned_sidecar_conflict_is_unsuccessful(xmp_only: bool) -> None:
+    """A conflicting sidecar is incomplete even when the media are current."""
+    with _review_temp() as folder:
+        asset = DummyAsset("a", "a.jpg")
+        service = DummyService(DummyAlbum("all", [asset]), cursor="stable")
+        options = PhotoSyncOptions(folder, xmp_sidecar=not xmp_only, xmp_only=xmp_only)
+        sidecar = folder / "a.jpg.xmp"
+        sidecar.write_bytes(b"unowned metadata")
+        result = run_photo_sync(service, options)
+        assert result.status == "incomplete" and not result.cursor_committed
+        assert sidecar.read_bytes() == b"unowned metadata"
+        _assert_uncommitted(options)
+
+
+@pytest.mark.parametrize("missing", ["original", "motion"])
+def test_missing_original_is_not_permitted_fallback(missing: str) -> None:
+    """A smaller image or absent Live Photo component cannot fulfill originals."""
+    with _review_temp() as folder:
+        asset = DummyAsset("a", "a.jpg", is_live_photo=missing == "motion")
+        if missing == "original":
+            asset.resources = {
+                "thumb": PhotoResource(
+                    key="thumb",
+                    filename="a.jpg",
+                    url="https://example.com/thumb",
+                    size=len(b"a:thumb"),
+                    type="public.jpeg",
+                    checksum="checksum-a",
+                )
+            }
+        result = run_photo_sync(
+            DummyService(DummyAlbum("all", [asset]), cursor="stable"),
+            PhotoSyncOptions(folder),
+        )
+        assert result.status == "incomplete" and not result.cursor_committed
+        assert not result.failed_count
+
+
+def test_incomplete_album_precedes_intentional_stop() -> None:
+    """An earlier count mismatch takes precedence over reaching the threshold."""
+
+    class EmptyPartialAlbum(DummyAlbum):
+        """One promised asset was not returned."""
+
+        def __len__(self) -> int:
+            return 1
+
+    with _review_temp() as folder:
+        first = EmptyPartialAlbum("first", [])
+        second = DummyAlbum("second", [DummyAsset("a", "a.jpg")])
+        service = DummyService(first, cursor="stable")
+        service.libraries["root"].albums.append(second)
+        options = PhotoSyncOptions(folder, albums=("first", "second"), until_found=1)
+        run_photo_sync(service, options)
+        result = run_photo_sync(service, options)
+        assert result.status == "incomplete"
+        assert result.completion_reason == "incomplete-album-scan"
+        assert not result.cursor_committed and not result.failed_count
+
+
+def test_missing_selected_album_prevents_early_stop() -> None:
+    """Resolve the whole selection before processing any selected album."""
+    with _review_temp() as folder:
+        asset = DummyAsset("a", "a.jpg")
+        service = DummyService(DummyAlbum("first", [asset]), cursor="stable")
+        options = PhotoSyncOptions(folder, albums=("first", "missing"), until_found=1)
+        with pytest.raises(PhotosServiceException):
+            run_photo_sync(service, options)
+        assert not asset.downloaded_versions

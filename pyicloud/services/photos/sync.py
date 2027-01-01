@@ -37,6 +37,7 @@ from pyicloud.exceptions import (
 )
 
 from ._dates import _date_bound_utc
+from ._sync_status import AlbumScanIssue, sync_status
 from .constants import (
     legacy_shared_stream_unsupported_message,
     unsupported_shared_library_album_message,
@@ -219,6 +220,14 @@ class PhotoSyncResult:
     failed_count: int = 0
     complete: bool = True
     completion_reason: str | None = None
+    cursor_committed: bool = False
+    preview: bool = False
+    incomplete_albums: list[AlbumScanIssue] = field(default_factory=list)
+
+    @property
+    def status(self) -> str:
+        """Return the requested operation's terminal status."""
+        return sync_status(self.complete, self.completion_reason, self.failed_count)
 
     def as_dict(self) -> dict[str, Any]:
         """Return a JSON-friendly summary payload."""
@@ -238,6 +247,10 @@ class PhotoSyncResult:
             "failed_count": self.failed_count,
             "complete": self.complete,
             "completion_reason": self.completion_reason,
+            "status": self.status,
+            "cursor_committed": self.cursor_committed,
+            "preview": self.preview,
+            "incomplete_albums": [issue.as_dict() for issue in self.incomplete_albums],
             "items": [item.as_dict() for item in self.items],
         }
 
@@ -379,6 +392,7 @@ def run_photo_sync(  # noqa: S3776
         state_path=str(options.state_path()),
         library=options.library,
         albums=list(options.normalized_albums()),
+        preview=preview,
     )
 
     state_backend = create_photo_sync_state(
@@ -405,6 +419,8 @@ def run_photo_sync(  # noqa: S3776
         current_cursor = _sync_cursor(selected_library, service)
         result.sync_cursor = current_cursor
         sync_complete = True
+        fallback_used = False
+        bounded_stop = False
         tracked_resources = list(state.iter_resources())
         tracked_paths = {
             _path_key(entry.relative_path): (entry.asset_id, entry.resource_key)
@@ -443,7 +459,7 @@ def run_photo_sync(  # noqa: S3776
             options, dry_run=False, only_print_filenames=False
         )
 
-        incomplete: list[str] = []
+        incomplete = result.incomplete_albums
         assets = _iter_sync_assets(service, selected_library, options, incomplete)
         lower, upper = _date_bound_utc(options.since), _date_bound_utc(options.until)
         pending: list[_RetentionCandidate] = []
@@ -500,7 +516,10 @@ def run_photo_sync(  # noqa: S3776
                 continue
             selection_complete = _complete_selection(asset, resources, options)
             if not selection_complete:
-                sync_complete = False
+                if _allowed_quality_fallback(asset, resources, options):
+                    fallback_used = True
+                else:
+                    sync_complete = False
             asset_ready_for_delete = not incomplete
             asset_confirmed_local = False
             asset_paths: list[str] = []
@@ -638,6 +657,17 @@ def run_photo_sync(  # noqa: S3776
                         )
                     )
                     result.listed_count += 1
+                    if not _try_local_metadata(
+                        asset,
+                        resource,
+                        resource_key,
+                        target_path,
+                        options,
+                        result,
+                        relative_path,
+                    ):
+                        sync_complete = False
+                        asset_ready_for_delete = False
                     continue
 
                 try:
@@ -780,25 +810,28 @@ def run_photo_sync(  # noqa: S3776
                 else:
                     consecutive_seen = 0
                 if consecutive_seen >= options.until_found:
-                    if sync_complete:
-                        result.completion_reason = "until-found"
+                    bounded_stop = sync_complete
                     sync_complete = False
                     break
 
-        for name in incomplete:
+        for issue in incomplete:
             sync_complete = False
-            _record_skip(result, "", "album", name, "incomplete-album-scan")
-        if sync_complete:
+            result.completion_reason = "incomplete-album-scan"
+            _record_skip(result, "", "album", issue.name, "incomplete-album-scan")
+        if not incomplete and (sync_complete or bounded_stop):
             if not current_cursor:
                 sync_complete = False
                 result.completion_reason = "missing-cursor"
             elif _sync_cursor(selected_library, service) != current_cursor:
                 sync_complete = False
                 result.completion_reason = "inventory-changed"
+            elif bounded_stop:
+                result.completion_reason = "until-found"
         if pending:
             for candidate in pending:
                 asset = candidate.asset
-                if not sync_complete or not current_cursor:
+                if not sync_complete or fallback_used or not current_cursor:
+                    sync_complete = False
                     _record_skip(
                         result, asset.id, "remote", asset.filename, "unstable-inventory"
                     )
@@ -859,6 +892,7 @@ def run_photo_sync(  # noqa: S3776
         if (
             options.auto_delete
             and sync_complete
+            and not fallback_used
             and not options.only_print_filenames
             and options.library == "root"
             and not options.albums
@@ -874,14 +908,18 @@ def run_photo_sync(  # noqa: S3776
 
         if (
             sync_complete
+            and not fallback_used
             and not result.failed_count
             and not preview
             and options.until_found is None
             and not options.xmp_only
         ):
             state.set_sync_cursor(current_cursor)
+            result.cursor_committed = True
 
-    result.complete = sync_complete and not result.failed_count
+    result.complete = sync_complete and not fallback_used and not result.failed_count
+    if sync_complete and fallback_used and not result.failed_count:
+        result.completion_reason = "rendition-fallback"
     if not result.complete and result.completion_reason is None:
         result.completion_reason = "incomplete-work"
     return result
@@ -949,22 +987,33 @@ def _can_short_circuit(  # noqa: S3776
     return True
 
 
-def _scan_album(album: Any, incomplete: list[str] | None) -> Iterator[Any]:
+def _scan_album(album: Any, incomplete: list[AlbumScanIssue] | None) -> Iterator[Any]:
     """Check each album before cross-album deduplication can hide a short scan."""
-    count = 0
+    seen: set[str] = set()
     for asset in album.photos:
-        count += 1
-        yield asset
-    # BasePhotoAlbum.photos yields unique IDs and resets its cached length.
-    if incomplete is not None and isinstance(album, Sized) and count != len(album):
-        incomplete.append(getattr(album, "name", "All Photos"))
+        if asset.id not in seen:
+            seen.add(asset.id)
+            yield asset
+    # BasePhotoAlbum.photos resets its cached length. Check the refreshed
+    # reported count after exhausting this album, before deduplicating albums.
+    if incomplete is not None and isinstance(album, Sized):
+        expected = len(album)
+        if expected != len(seen):
+            incomplete.append(
+                AlbumScanIssue(
+                    getattr(album, "name", "All Photos"),
+                    expected,
+                    len(seen),
+                    getattr(album, "id", None),
+                )
+            )
 
 
 def _iter_sync_assets(  # noqa: S3776
     service: Any,
     library: Any,
     options: PhotoSyncOptions,
-    incomplete: list[str] | None = None,
+    incomplete: list[AlbumScanIssue] | None = None,
 ) -> Iterator[Any]:
     seen: set[str] = set()
     album_names = options.normalized_albums()
@@ -974,6 +1023,7 @@ def _iter_sync_assets(  # noqa: S3776
             raise PhotosServiceException(
                 f"Photo library '{options.library}' does not support album-based sync."
             )
+        albums = []
         for album_name in album_names:
             album = album_container.find(album_name)
             if album is None:
@@ -987,6 +1037,8 @@ def _iter_sync_assets(  # noqa: S3776
                 raise PhotosServiceException(
                     f"No album named '{album_name}' was found."
                 )
+            albums.append(album)
+        for album in albums:
             for asset in _scan_album(album, incomplete):
                 if asset.id in seen:
                     continue
@@ -1562,6 +1614,28 @@ def _complete_selection(
     )
 
 
+def _allowed_quality_fallback(
+    asset: Any, resources: list[tuple[str, PhotoResource]], options: PhotoSyncOptions
+) -> bool:
+    """Allow lower-size replacements without accepting missing originals."""
+    keys = {key for key, _ in resources}
+    primary = {options.size}
+    if options.size == "original" and options.align_raw != "as-is":
+        primary.add("alternative")
+    if not keys.intersection(primary) and (
+        options.size == "original"
+        or not keys.intersection({"original", "medium", "thumb"})
+    ):
+        return False
+    if not getattr(asset, "is_live_photo", False) or options.skip_videos:
+        return True
+    motion = f"{options.live_photo_size}_video"
+    return motion in keys or (
+        options.live_photo_size != "original"
+        and bool(keys.intersection({"original_video", "medium_video", "thumb_video"}))
+    )
+
+
 def _archival_selection(
     asset: Any, resources: list[tuple[str, PhotoResource]], options: PhotoSyncOptions
 ) -> bool:
@@ -1643,6 +1717,18 @@ def _try_local_metadata(
             result, asset.id, resource_key, relative_path, "local-metadata-failed"
         )
         return False
+    if options.xmp_sidecar and not resource_key.endswith("_video"):
+        record = getattr(asset, "_asset_record", None)
+        sidecar = target_path.with_name(target_path.name + ".xmp")
+        preview = options.dry_run or options.only_print_filenames
+        if not has_exportable_xmp(record) or (
+            (not preview or sidecar.exists() or sidecar.is_symlink())
+            and not verified_xmp_sidecar(target_path, record)
+        ):
+            _record_skip(
+                result, asset.id, resource_key, relative_path, "unverified-xmp"
+            )
+            return False
     return True
 
 

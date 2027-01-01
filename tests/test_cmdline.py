@@ -7807,3 +7807,112 @@ def test_photos_watch_stops_on_uncertain_mutation_cli(output_format: str) -> Non
             watch.assert_called_once()
         else:
             sync.assert_called_once()
+
+
+@pytest.mark.parametrize("output_format", ["text", "json"])
+def test_photos_incomplete_inventory_cli(output_format: str) -> None:
+    """A count mismatch exits unsuccessfully even when every transfer succeeds."""
+    with (
+        _review_temp() as folder,
+        patch.object(FakePhotoAlbum, "__len__", return_value=2),
+    ):
+        result = _invoke(
+            FakeAPI(),
+            "photos",
+            "sync",
+            "--directory",
+            str(folder),
+            output_format=output_format,
+        )
+        assert result.exit_code == 1
+        assert "incomplete-album-scan" in result.stdout
+        if output_format == "json":
+            payload = json.loads(result.stdout)
+            assert payload["status"] == "incomplete" and not payload["failed_count"]
+            assert not payload["cursor_committed"]
+            assert payload["incomplete_albums"][0]["expected_count"] == 2
+            assert payload["incomplete_albums"][0]["observed_count"] == 1
+        else:
+            assert "incomplete" in result.stdout
+
+
+@pytest.mark.parametrize("output_format", ["text", "json"])
+def test_photos_watch_mixed_incomplete_and_success_cli(output_format: str) -> None:
+    """A later healthy pass does not erase the earlier incomplete outcome."""
+    with _review_temp() as folder:
+        api = FakeAPI()
+        bad = PhotoSyncResult(
+            str(folder),
+            "state",
+            "root",
+            [],
+            complete=False,
+            completion_reason="incomplete-album-scan",
+        )
+        good = PhotoSyncResult(str(folder), "state", "root", [])
+        with (
+            patch.object(api.photos, "sync", side_effect=[bad, good]),
+            patch.object(api.photos, "watch", return_value=iter([bad, good])),
+            patch("pyicloud.cli.commands.photos.time.sleep"),
+        ):
+            response = _invoke(
+                api,
+                "photos",
+                "watch",
+                "--directory",
+                str(folder),
+                "--interval",
+                "1",
+                "--iterations",
+                "2",
+                output_format=output_format,
+            )
+        assert response.exit_code == 1
+        if output_format == "json":
+            assert [row["status"] for row in json.loads(response.stdout)] == [
+                "incomplete",
+                "complete",
+            ]
+        else:
+            assert "Photo Watch Run 2" in response.stdout
+
+
+@pytest.mark.parametrize("ending", ["exhausted", "interrupt", "uncertain", "bounded"])
+def test_photos_bounded_json_watch_terminal_outcome(ending: str) -> None:
+    """Preserve completed JSON rows and stop immediately after terminal uncertainty."""
+    with _review_temp() as folder:
+        api = FakeAPI()
+        first = PhotoSyncResult(str(folder), "state", "root", [])
+        if ending == "uncertain":
+            first.complete = False
+            first.completion_reason = "remote-deletion-uncertain"
+
+        def runs() -> Iterator[PhotoSyncResult]:
+            yield first
+            if ending == "interrupt":
+                raise KeyboardInterrupt
+            if ending in {"uncertain", "bounded"}:
+                pytest.fail("Watch consumed another iteration after stopping.")
+
+        with patch.object(api.photos, "watch", return_value=runs()):
+            response = _invoke(
+                api,
+                "photos",
+                "watch",
+                "--directory",
+                str(folder),
+                "--interval",
+                "1",
+                "--iterations",
+                "1" if ending == "bounded" else "2",
+                output_format="json",
+            )
+        assert (
+            response.exit_code
+            == {"exhausted": 1, "interrupt": 130, "uncertain": 1, "bounded": 0}[ending]
+        )
+        rows = json.loads(response.stdout)
+        assert len(rows) == 1
+        assert rows[0]["status"] == (
+            "uncertain" if ending == "uncertain" else "complete"
+        )

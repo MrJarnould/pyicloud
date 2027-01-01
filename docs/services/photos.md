@@ -241,13 +241,30 @@ a fresh inventory after remote retention (`retention-recheck`). A failed
 transfer prevents either automatic cleanup or remote retention and prevents
 advancing the completed cursor. Previously verified files remain intact.
 
-The sync command returns exit status 1 after reporting failed actions. Bounded
-watch reports each run and returns 1 if any run recorded a failure; ordinary
-recoverable failures are retried on later passes. An unconfirmed remote
-deletion stops watch and prevents further retention in that pass. Inspect the
-remote library before starting another run. The deletion itself is not retried.
-A completion reason without any failed actions is reported independently of
-the exit status.
+The SDK result and CLI JSON also report `status`, with the following
+exit status contract for sync and watch:
+
+| Status       | Meaning                                                          | Exit |
+| ------------ | ---------------------------------------------------------------- | ---- |
+| `complete`   | Requested work finished successfully, including healthy previews | 0    |
+| `bounded`    | Intentional early stop                                           | 0    |
+| `deferred`   | Safety recheck or permitted lower-size fallback                  | 0    |
+| `incomplete` | Unstable inventory or incomplete required exports                | 1    |
+| `failed`     | One or more failed actions                                       | 1    |
+| `uncertain`  | Remote deletion could not be confirmed                           | 1    |
+
+`preview` identifies dry runs and filename-only listings. `cursor_committed`
+indicates that this run wrote the observed `sync_cursor` as completed state;
+it is false for previews, early stops, fallbacks and cursor short circuits.
+`incomplete_albums` records the affected album name, ID if available, expected
+count and observed distinct asset count. A permitted lower-size fallback
+does not authorize cleanup or mark the inventory complete.
+
+Bounded watch reports every completed run and returns 1 if any run was
+unsuccessful. Recoverable errors can be repaired on later passes. An
+unconfirmed remote deletion stops watch immediately; inspect the remote
+library before restarting. The deletion itself is not retried.
+Interrupting watch returns 130 and retains completed JSON results.
 
 ### Adopt an existing mirror
 
