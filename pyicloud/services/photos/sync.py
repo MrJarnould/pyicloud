@@ -64,8 +64,15 @@ from .state import (
 )
 
 DEFAULT_FOLDER_STRUCTURE = "none"
-PRIMARY_SYNC_VERSIONS = {"original", "medium", "thumb"}
-LIVE_PHOTO_SYNC_VERSIONS = {"original", "medium", "thumb"}
+PRIMARY_SYNC_VERSIONS = (
+    "original",
+    "alternative",
+    "medium",
+    "thumb",
+    "adjusted",
+    "both",
+)
+LIVE_PHOTO_SYNC_VERSIONS = ("original", "medium", "thumb")
 UNSAFE_PATH_COMPONENT_CHARS = re.compile(r'[\x00-\x1f/\\:<>"|?*]+')
 WINDOWS_DEVICE_NAME = re.compile(
     r"(?:CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|COM[1-9¹²³]|LPT[1-9¹²³])",
@@ -108,6 +115,25 @@ class PhotoSyncOptions:
     screenshot_directory: str = ""
     live_photo_directory: str = ""
     xmp_only: bool = False
+    sizes: tuple[str, ...] = ()
+    live_photo_sizes: tuple[str, ...] = ()
+    strict_size: bool = False
+    skip_live_photo_videos: bool = False
+
+    def primary_sizes(self) -> tuple[str, ...]:
+        """Return primary selections in stable order."""
+        return tuple(
+            sorted(set(self.sizes or (self.size,)), key=PRIMARY_SYNC_VERSIONS.index)
+        )
+
+    def motion_sizes(self) -> tuple[str, ...]:
+        """Return companion selections in stable order."""
+        return tuple(
+            sorted(
+                set(self.live_photo_sizes or (self.live_photo_size,)),
+                key=LIVE_PHOTO_SYNC_VERSIONS.index,
+            )
+        )
 
     def selection_payload(self) -> dict[str, Any]:
         """Keep legacy target keys unchanged when selection is disabled."""
@@ -126,6 +152,11 @@ class PhotoSyncOptions:
             "screenshot_directory": self.screenshot_directory,
             "live_photo_directory": self.live_photo_directory,
             "xmp_only": self.xmp_only,
+            "sizes": sorted(set(self.sizes)),
+            "live_photo_sizes": sorted(set(self.live_photo_sizes)),
+            "strict_size": self.strict_size,
+            "skip_live_photo_videos": self.skip_live_photo_videos,
+            "alternative": self.size == "alternative",
         }
         return {key: value for key, value in values.items() if value}
 
@@ -186,6 +217,7 @@ class PhotoSyncItem:
     path: str
     action: str
     reason: str | None = None
+    requested_keys: tuple[str, ...] = ()
 
     def as_dict(self) -> dict[str, Any]:
         """Return a JSON-friendly item payload."""
@@ -196,6 +228,7 @@ class PhotoSyncItem:
             "path": self.path,
             "action": self.action,
             "reason": self.reason,
+            "requested_keys": list(self.requested_keys),
         }
 
 
@@ -284,6 +317,10 @@ def _validate_selection(options: PhotoSyncOptions) -> None:
         or options.until_found is not None
         or options.size != "original"
         or options.align_raw != "as-is"
+        or options.sizes
+        or options.live_photo_sizes
+        or options.strict_size
+        or options.skip_live_photo_videos
     ):
         raise PhotosServiceException(
             "--xmp-only requires original names and cannot edit, "
@@ -313,16 +350,29 @@ def validate_photo_sync_options(options: PhotoSyncOptions) -> None:
         raise PhotosServiceException(
             "--auto-delete cannot be combined with --keep-icloud-recent-days."
         )
-    if options.size not in PRIMARY_SYNC_VERSIONS:
+    if any(
+        size not in PRIMARY_SYNC_VERSIONS for size in (options.size, *options.sizes)
+    ):
         raise PhotosServiceException(
-            f"Unsupported photo size '{options.size}'. Choose from: "
-            "original, medium, thumb."
+            "Unsupported photo size. Choose from: original, alternative, "
+            "medium, thumb, adjusted, both."
         )
-    if options.live_photo_size not in LIVE_PHOTO_SYNC_VERSIONS:
+    if any(
+        size not in LIVE_PHOTO_SYNC_VERSIONS
+        for size in (options.live_photo_size, *options.live_photo_sizes)
+    ):
         raise PhotosServiceException(
-            "Unsupported live photo size "
-            f"'{options.live_photo_size}'. Choose from: original, medium, thumb."
+            "Unsupported live photo size. Choose from: original, medium, thumb."
         )
+    if (options.sizes and options.size != "original") or (
+        options.live_photo_sizes and options.live_photo_size != "original"
+    ):
+        raise PhotosServiceException("Use either a single size or a size list.")
+    primary = options.primary_sizes()
+    if primary == ("adjusted",) and options.motion_sizes() != ("original",):
+        raise PhotosServiceException("Edited exports use their own companion size.")
+    if {"adjusted", "both"}.intersection(primary) and options.align_raw != "as-is":
+        raise PhotosServiceException("Edited exports require default RAW alignment.")
     if options.align_raw not in {"as-is", "original", "alternative"}:
         raise PhotosServiceException(
             "Unsupported RAW alignment "
@@ -485,22 +535,39 @@ def run_photo_sync(  # noqa: S3776
                     sync_complete = False
                 continue
             refreshes_before = getattr(asset, "_download_refreshes", 0)
-            resources = _select_resources(asset, options)
-            if not resources:
-                if not _intentionally_excluded(asset, options):
-                    consecutive_seen = 0
-                    _record_skip(
-                        result,
-                        asset.id,
-                        "asset",
-                        asset.filename,
-                        "missing-resource-metadata",
-                    )
-                    sync_complete = False
+            plan = _rendition_plan(asset, options)
+            resources = list(plan.resources.items())
+            if _intentionally_excluded(asset, options):
                 continue
-            selection_complete = _complete_selection(asset, resources, options)
+            if plan.missing and (
+                resources
+                or options.strict_size
+                or options.sizes
+                or options.live_photo_sizes
+                or options.size == "alternative"
+            ):
+                for key in plan.missing:
+                    record = _record_failure if options.strict_size else _record_skip
+                    record(
+                        result, asset.id, key, asset.filename, "rendition-unavailable"
+                    )
+                    result.items[-1].requested_keys = (key,)
+            elif not resources:
+                _record_skip(
+                    result,
+                    asset.id,
+                    "asset",
+                    asset.filename,
+                    "missing-resource-metadata",
+                )
+            if not resources:
+                consecutive_seen = 0
+                sync_complete = False
+                continue
+            selection_complete = not plan.missing and not plan.inexact
             if not selection_complete:
                 sync_complete = False
+            media_start = len(result.items)
             asset_ready_for_delete = not incomplete
             asset_confirmed_local = False
             asset_paths: list[str] = []
@@ -709,6 +776,9 @@ def run_photo_sync(  # noqa: S3776
                 ):
                     sync_complete = False
                     asset_ready_for_delete = False
+
+            for item in result.items[media_start:]:
+                item.requested_keys = tuple(plan.requested.get(item.resource_key, ()))
 
             if getattr(asset, "_download_refreshes", 0) != refreshes_before:
                 # A refreshed download can expose companion renditions that
@@ -1040,10 +1110,14 @@ def _routed_path(asset: Any, resource: Any, key: str, options: PhotoSyncOptions)
         route = options.video_directory
     elif options.screenshot_directory and getattr(asset, "is_screenshot", False):
         route = options.screenshot_directory
-    return (
-        PurePosixPath(route)
-        / _render_relative_path(asset, resource, options.folder_structure)
-    ).as_posix()
+    path = PurePosixPath(route) / _render_relative_path(
+        asset, resource, options.folder_structure
+    )
+    if options.sizes or options.live_photo_sizes:
+        quality = key.removesuffix("_video")
+        if quality in {"alternative", "medium", "thumb"}:
+            path = path.with_name(f"{path.stem}-{quality}{path.suffix}")
+    return path.as_posix()
 
 
 def _export_sidecar(
@@ -1088,42 +1162,104 @@ def _export_sidecar(
     result.exported_count += 1
 
 
-def _select_resources(
-    asset: Any, options: PhotoSyncOptions
-) -> list[tuple[str, PhotoResource]]:
+@dataclass
+class _RenditionPlan:
+    """Resolve logical requests to unique, actual resource identities."""
+
+    resources: dict[str, PhotoResource] = field(default_factory=dict)
+    requested: dict[str, list[str]] = field(default_factory=dict)
+    missing: list[str] = field(default_factory=list)
+    inexact: bool = False
+
+    def add(
+        self,
+        resources: dict[str, PhotoResource],
+        key: str,
+        fallbacks: tuple[str, ...] = (),
+    ) -> bool:
+        """Register a resource once and retain every logical request."""
+        exact = _resolve_resource(resources, (key,))
+        found = exact or _resolve_resource(resources, fallbacks)
+        if found is None:
+            self.missing.append(key)
+            return False
+        actual, resource = found
+        self.resources[actual] = resource
+        requests = self.requested.setdefault(actual, [])
+        if key not in requests:
+            requests.append(key)
+        if exact is None:
+            self.inexact = True
+        return exact is not None
+
+
+def _rendition_plan(asset: Any, options: PhotoSyncOptions) -> _RenditionPlan:
+    plan = _RenditionPlan()
+    if _intentionally_excluded(asset, options):
+        return plan
     resources = apply_align_raw_policy(
         getattr(asset, "resources", {}), options.align_raw
     )
-    if asset.item_type == "movie":
-        if options.skip_videos:
-            return []
-        primary = _resolve_resource(
-            resources, [options.size, "original", "medium", "thumb"]
-        )
-        return [] if primary is None else [primary]
-
-    if getattr(asset, "is_live_photo", False) and options.skip_live_photos:
-        return []
-
-    selected: list[tuple[str, PhotoResource]] = []
-    primary = _resolve_resource(
-        resources, [options.size, "original", "medium", "thumb"]
+    primary = options.primary_sizes()
+    ordinary = [key for key in primary if key not in {"adjusted", "both"}]
+    if "both" in primary and "original" not in ordinary:
+        ordinary.insert(0, "original")
+    fallback = () if options.strict_size else ("original", "medium", "thumb")
+    for key in ordinary:
+        plan.add(resources, key, () if key == "alternative" else fallback)
+    live = (
+        asset.item_type != "movie"
+        and getattr(asset, "is_live_photo", False)
+        and not options.skip_videos
+        and not options.skip_live_photo_videos
     )
-    if primary is not None:
-        selected.append(primary)
+    if live and ordinary:
+        _plan_motion(plan, resources, options)
+    has_edit = "adjusted" in resources or getattr(
+        asset, "has_adjusted_components", False
+    )
+    if "adjusted" in primary or ("both" in primary and has_edit):
+        _plan_edit(plan, resources, options, live)
+    return plan
 
-    if getattr(asset, "is_live_photo", False) and not options.skip_videos:
-        live_key = {
-            "original": "original_video",
-            "medium": "medium_video",
-            "thumb": "thumb_video",
-        }[options.live_photo_size]
-        live = _resolve_resource(
-            resources, [live_key, "original_video", "medium_video", "thumb_video"]
+
+def _plan_motion(
+    plan: _RenditionPlan, resources: dict[str, PhotoResource], options: PhotoSyncOptions
+) -> None:
+    fallback = (
+        () if options.strict_size else ("original_video", "medium_video", "thumb_video")
+    )
+    for size in options.motion_sizes():
+        plan.add(resources, f"{size}_video", fallback)
+
+
+def _plan_edit(
+    plan: _RenditionPlan,
+    resources: dict[str, PhotoResource],
+    options: PhotoSyncOptions,
+    live: bool,
+) -> None:
+    fallback = () if options.strict_size else ("original",)
+    edited = plan.add(resources, "adjusted", fallback)
+    if live and not edited and not options.strict_size:
+        originals = {
+            key: value for key, value in resources.items() if key != "adjusted_video"
+        }
+        plan.add(originals, "adjusted_video", ("original_video",))
+    elif live and not edited:
+        plan.missing.append("adjusted_video")
+    elif live and edited:
+        plan.add(
+            resources,
+            "adjusted_video",
+            () if options.strict_size else ("original_video",),
         )
-        if live is not None and live[0] not in {entry[0] for entry in selected}:
-            selected.append(live)
-    return selected
+
+
+def _select_resources(
+    asset: Any, options: PhotoSyncOptions
+) -> list[tuple[str, PhotoResource]]:
+    return list(_rendition_plan(asset, options).resources.items())
 
 
 def _resolve_resource(
@@ -1500,6 +1636,7 @@ def _apply_local_metadata(
             path=target_path,
             asset_record=getattr(asset, "_asset_record", None),
             dry_run=options.dry_run,
+            adjusted=resource_key == "adjusted",
         )
 
 
@@ -1546,22 +1683,6 @@ def _intentionally_excluded(asset: Any, options: PhotoSyncOptions) -> bool:
     )
 
 
-def _complete_selection(
-    asset: Any, resources: list[tuple[str, PhotoResource]], options: PhotoSyncOptions
-) -> bool:
-    keys = {key for key, _ in resources}
-    wanted = {options.size}
-    if options.size == "original" and options.align_raw != "as-is":
-        wanted.add("alternative")
-    if not keys.intersection(wanted):
-        return False
-    return (
-        not getattr(asset, "is_live_photo", False)
-        or options.skip_videos
-        or f"{options.live_photo_size}_video" in keys
-    )
-
-
 def _archival_selection(
     asset: Any, resources: list[tuple[str, PhotoResource]], options: PhotoSyncOptions
 ) -> bool:
@@ -1576,6 +1697,8 @@ def _archival_selection(
     if getattr(asset, "has_unarchived_components", False) or {
         "alternative",
         "sidecar",
+        "adjusted",
+        "adjusted_video",
     }.intersection(asset.resources):
         return False
     for _, resource in resources:

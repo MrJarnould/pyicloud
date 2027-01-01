@@ -2782,6 +2782,8 @@ class PhotoAsset:
 
     PHOTO_VERSION_LOOKUP: dict[str, str] = {
         "original": "resOriginal",
+        "adjusted": "resJPEGFull",
+        "adjusted_video": "resVidMed",
         "alternative": "resOriginalAlt",
         "medium": "resJPEGMed",
         "thumb": "resJPEGThumb",
@@ -2793,6 +2795,7 @@ class PhotoAsset:
 
     VIDEO_VERSION_LOOKUP: dict[str, str] = {
         "original": "resOriginal",
+        "adjusted": "resVidFull",
         "medium": "resVidMed",
         "thumb": "resVidSmall",
         "thumb_image": "resJPEGThumb",
@@ -2951,42 +2954,81 @@ class PhotoAsset:
             else ("resOriginalVidCompl",)
         )
         return any(
-            record_field_value(self._master_record, prefix + field) is not None
+            record_field_value(record, prefix + field) is not None
+            for record in (self._asset_record, self._master_record)
             for prefix in prefixes
             for field in ("Res", "FileType", "Fingerprint", "Width", "Height")
         )
 
     @property
+    def has_adjusted_components(self) -> bool:
+        """Detect edited rendering metadata even without a download token."""
+        edited = "resVidFull" if self.item_type == "movie" else "resJPEGFull"
+        return any(
+            record_field_value(self._asset_record, edited + field) is not None
+            for field in ("Res", "FileType", "Fingerprint", "Width", "Height")
+        )
+
+    @property
     def has_unarchived_components(self) -> bool:
-        """Indicate an alternate original or adjustment sidecar in master metadata."""
+        """Detect edits and alternate components omitted by original-only exports."""
+        if self.has_adjusted_components:
+            return True
         return any(
             record_field_value(self._master_record, prefix + field) is not None
             for prefix in ("resOriginalAlt", "resSidecar")
             for field in ("Res", "FileType", "Fingerprint", "Width", "Height")
         )
 
+    def _resource_record(self, key: str, prefix: str) -> CKRecord:
+        """Keep originals on the master and edits on their own asset."""
+        if key in {"adjusted", "adjusted_video"}:
+            return self._asset_record
+        if (
+            key.startswith(("medium", "thumb"))
+            and record_field_value(self._asset_record, prefix + "Res") is not None
+        ):
+            return self._asset_record
+        return self._master_record
+
+    def _build_resource(self, key: str, prefix: str) -> PhotoResource | None:
+        record = self._resource_record(key, prefix)
+        resource = build_photo_resource(
+            key=key,
+            prefix=prefix,
+            master_record=record,
+            filename=self.filename,
+            item_type_extensions=self.FILE_TYPE_EXTENSIONS,
+            is_live_photo=self.is_live_photo,
+            item_type_lookup=self.ITEM_TYPES,
+        )
+        if resource is None:
+            return None
+        resource.from_asset = record is self._asset_record
+        if key in {"adjusted", "adjusted_video"}:
+            stem, ext = os.path.splitext(resource.filename)
+            if resource.type not in self.FILE_TYPE_EXTENSIONS:
+                ext = ".JPG" if prefix == "resJPEGFull" else ".MOV"
+            resource.filename = f"{stem}-adjusted{ext}"
+        return resource
+
     @property
     def resources(self) -> dict[str, PhotoResource]:
         """Return the available download resources for the asset."""
         if self._resources is None:
-            self._resources = {}
             mapping = (
                 self.VIDEO_VERSION_LOOKUP
                 if self.item_type == "movie"
                 else self.PHOTO_VERSION_LOOKUP
             )
-            for key, prefix in mapping.items():
-                resource = build_photo_resource(
-                    key=key,
-                    prefix=prefix,
-                    master_record=self._master_record,
-                    filename=self.filename,
-                    item_type_extensions=self.FILE_TYPE_EXTENSIONS,
-                    is_live_photo=self.is_live_photo,
-                    item_type_lookup=self.ITEM_TYPES,
-                )
-                if resource is not None:
-                    self._resources[key] = resource
+            self._resources = {
+                key: resource
+                for key, prefix in mapping.items()
+                if (resource := self._build_resource(key, prefix)) is not None
+            }
+            # A medium preview alone is not evidence of an edited Live Photo.
+            if "adjusted" not in self._resources:
+                self._resources.pop("adjusted_video", None)
         return self._resources
 
     @property

@@ -102,6 +102,7 @@ def test_sync_item_and_result_as_dict() -> None:
         "path": "photo.jpg",
         "action": "downloaded",
         "reason": "already-current",
+        "requested_keys": [],
     }
 
     result = PhotoSyncResult(

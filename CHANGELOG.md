@@ -10,6 +10,8 @@ Releases from `2.0.0b6` up to `2.7.0` follow [Semantic Versioning](https://semve
 
 ### Added
 
+- Export multiple Photos renditions with repeatable sizes, exact quality selection and explicit fallback reporting.
+
 - Report Photos sync completion and per-resource failures in SDK and CLI results.
 
 - Verify existing Photos mirror files and optionally adopt matching originals as protected archive entries.

@@ -194,8 +194,8 @@ def _build_photo_sync_options(
     state_dir: Path | None,
     library: str,
     album: list[str] | None,
-    size: str,
-    live_photo_size: str,
+    size: str | list[str] | None,
+    live_photo_size: str | list[str] | None,
     folder_structure: str,
     recent: int | None,
     until_found: int | None,
@@ -219,16 +219,30 @@ def _build_photo_sync_options(
     live_photo_directory: str = "",
     xmp_only: bool = False,
     resume: bool = False,
+    strict_size: bool = False,
+    skip_live_photo_videos: bool = False,
 ) -> PhotoSyncOptions:
     """Build one canonical sync options object for sync-style commands."""
 
+    sizes = (
+        [size] if isinstance(size, str) else list(dict.fromkeys(size or ["original"]))
+    )
+    motion = (
+        [live_photo_size]
+        if isinstance(live_photo_size, str)
+        else list(dict.fromkeys(live_photo_size or ["original"]))
+    )
     return PhotoSyncOptions(
         directory=directory,
         state_dir=state_dir,
         library=library,
         albums=tuple(album or ()),
-        size=size,
-        live_photo_size=live_photo_size,
+        size=sizes[0] if len(sizes) == 1 else "original",
+        live_photo_size=motion[0] if len(motion) == 1 else "original",
+        sizes=tuple(sizes) if len(sizes) > 1 else (),
+        live_photo_sizes=tuple(motion) if len(motion) > 1 else (),
+        strict_size=strict_size,
+        skip_live_photo_videos=skip_live_photo_videos,
         folder_structure=folder_structure,
         recent=recent,
         until_found=until_found,
@@ -283,12 +297,22 @@ def _render_photo_sync_result(
         )
     )
     for item in payload["items"]:
-        if item["action"] == "skipped" and item.get("reason") == "already-current":
+        requested = item.get("requested_keys", [])
+        mismatch = requested and requested != [item.get("resource_key")]
+        if (
+            item["action"] == "skipped"
+            and item.get("reason") == "already-current"
+            and not mismatch
+        ):
             continue
         description = f"{item['action']}: {item['path']}"
         if item["action"] in {"would-delete", "deleted", "skipped", "failed"}:
             scope = "remote" if item["resource_key"] == "remote" else "local"
             description += f" ({scope}, {item.get('reason') or 'unspecified'})"
+        if mismatch:
+            description += (
+                f" (requested: {', '.join(requested)}, actual: {item['resource_key']})"
+            )
         state.console.print(description)
 
 
@@ -861,7 +885,9 @@ def photos_download(
     library: str = typer.Option("root", "--library", help=_PHOTO_LIBRARY_KEY_HELP),
     output: Path = typer.Option(..., "--output", help="Destination file path."),
     version: str = typer.Option(
-        "original", "--version", help="Photo version to download."
+        "original",
+        "--version",
+        help="Photo version, including adjusted or adjusted_video.",
     ),
     username: UsernameOption = None,
     session_dir: SessionDirOption = None,
@@ -947,15 +973,28 @@ def photos_sync(
             "<directory>/.pyicloud-state."
         ),
     ),
-    size: str = typer.Option(
-        "original",
+    size: list[str] | None = typer.Option(
+        None,
         "--size",
-        help="Primary photo size to sync: original, medium, or thumb.",
+        help=(
+            "Repeat for multiple sizes: original, alternative, medium, "
+            "thumb, adjusted, both."
+        ),
     ),
-    live_photo_size: str = typer.Option(
-        "original",
+    live_photo_size: list[str] | None = typer.Option(
+        None,
         "--live-photo-size",
-        help="Live photo video size to sync: original, medium, or thumb.",
+        help="Repeat for multiple Live Photo video sizes: original, medium, thumb.",
+    ),
+    strict_size: bool = typer.Option(
+        False,
+        "--strict-size",
+        help="Fail unavailable renditions instead of falling back.",
+    ),
+    skip_live_photo_videos: bool = typer.Option(
+        False,
+        "--skip-live-photo-videos",
+        help="Keep stills but omit their companion videos.",
     ),
     folder_structure: str = typer.Option(
         "none",
@@ -1083,6 +1122,8 @@ def photos_sync(
         album=album,
         size=size,
         live_photo_size=live_photo_size,
+        strict_size=strict_size,
+        skip_live_photo_videos=skip_live_photo_videos,
         folder_structure=folder_structure,
         recent=recent,
         until_found=until_found,
@@ -1134,7 +1175,8 @@ def photos_sync(
         state.write_json(payload)
     elif only_print_filenames:
         for item in payload["items"]:
-            state.console.print(item["path"])
+            if item.get("reason") != "rendition-unavailable":
+                state.console.print(item["path"])
     else:
         _render_photo_sync_result(state, payload, title="Photo Sync")
     if payload["failed_count"]:
@@ -1169,15 +1211,28 @@ def photos_watch(  # noqa: S3776
             "<directory>/.pyicloud-state."
         ),
     ),
-    size: str = typer.Option(
-        "original",
+    size: list[str] | None = typer.Option(
+        None,
         "--size",
-        help="Primary photo size to sync: original, medium, or thumb.",
+        help=(
+            "Repeat for multiple sizes: original, alternative, medium, "
+            "thumb, adjusted, both."
+        ),
     ),
-    live_photo_size: str = typer.Option(
-        "original",
+    live_photo_size: list[str] | None = typer.Option(
+        None,
         "--live-photo-size",
-        help="Live photo video size to sync: original, medium, or thumb.",
+        help="Repeat for multiple Live Photo video sizes: original, medium, thumb.",
+    ),
+    strict_size: bool = typer.Option(
+        False,
+        "--strict-size",
+        help="Fail unavailable renditions instead of falling back.",
+    ),
+    skip_live_photo_videos: bool = typer.Option(
+        False,
+        "--skip-live-photo-videos",
+        help="Keep stills but omit their companion videos.",
     ),
     folder_structure: str = typer.Option(
         "none",
@@ -1318,6 +1373,8 @@ def photos_watch(  # noqa: S3776
         album=album,
         size=size,
         live_photo_size=live_photo_size,
+        strict_size=strict_size,
+        skip_live_photo_videos=skip_live_photo_videos,
         folder_structure=folder_structure,
         recent=recent,
         until_found=until_found,
@@ -1416,7 +1473,8 @@ def photos_watch(  # noqa: S3776
                 if iterations is None or (iterations and iterations > 1):
                     state.console.print(f"run {payload['iteration']}")
                 for item in payload["items"]:
-                    state.console.print(item["path"])
+                    if item.get("reason") != "rendition-unavailable":
+                        state.console.print(item["path"])
             else:
                 _render_photo_sync_result(
                     state,

@@ -237,6 +237,7 @@ def normalize_photo_sync_item(item: Any) -> dict[str, Any]:
         "path": getattr(item, "path", None),
         "action": getattr(item, "action", None),
         "reason": getattr(item, "reason", None),
+        "requested_keys": list(getattr(item, "requested_keys", ())),
     }
 
 

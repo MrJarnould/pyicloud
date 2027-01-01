@@ -116,6 +116,41 @@ originals or adjustment sidecars indicated by the master record. The
 `recorded_asset_date` and `recorded_added_date` properties return `None` when
 their timestamps are unavailable.
 
+### Multiple renditions and exact quality
+
+The primary and companion size options can be repeated independently:
+
+```bash
+icloud photos sync --directory ./archive --size original --size medium --size thumb --live-photo-size original --live-photo-size medium --strict-size
+```
+
+The SDK equivalents are `PhotoSyncOptions(sizes=("original", "medium"),
+live_photo_sizes=("original", "medium"), strict_size=True, directory=path)`.
+The existing single-size defaults remain unchanged. Duplicate requests are
+deduplicated and their order does not change the sync target. Multiple-size
+exports append the actual quality to alternative, medium and thumbnail
+filenames, so separate renditions can be identified without the manifest.
+
+- `alternative` selects the paired RAW or JPEG original, when available.
+- `adjusted` selects the edited rendering. Without strict selection it can
+  fall back to the original. `both` selects the original plus an edit if one
+  exists. Edited files have an `-adjusted` suffix.
+- Edited Live Photos use the edited motion companion where available; without
+  strict selection they can fall back to the original companion. The ordinary
+  Live Photo size options apply only to ordinary renditions.
+- `--skip-live-photo-videos` skips motion companions without skipping
+  standalone videos or Live Photo stills.
+- `--strict-size` reports unavailable requested renditions as failures and
+  never substitutes another quality. Non-strict fallback is reported by the
+  actual `resource_key` and the logical `requested_keys` in JSON.
+  A fallback is not a complete selection for the sync cursor or
+  `--until-found`. Filename-only output omits unavailable renditions;
+  use JSON to inspect missing requests.
+
+Use distinct export directories for different selection policies. Multiple
+sizes, strict selection, alternative-only exports and omitted companions
+cannot be combined with automatic deletion or remote retention.
+
 ### Recoverable Shared Library cleanup
 
 Use `shared-cleanup` on an existing, complete Shared Library mirror. It reports

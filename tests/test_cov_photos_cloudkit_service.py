@@ -1395,3 +1395,111 @@ def test_library_database_scope() -> None:
     library.service._shared_client = None
     library.service._private_client = client
     assert library.database_scope == "private"
+
+
+def _rendition(prefix: str, url: str) -> dict[str, Any]:
+    """Build matching metadata with a variable record prefix."""
+    fields = _thumb_fields(url)
+    if prefix.startswith("resVid"):
+        fields["resJPEGThumbFileType"]["value"] = "com.apple.quicktime-movie"
+    return {
+        name.replace("resJPEGThumb", prefix): value for name, value in fields.items()
+    }
+
+
+def test_adjusted_shared_master() -> None:
+    """Separate edits must retain their own previews, dimensions and companions."""
+    master = _ck_record(
+        "CPLMaster",
+        "master-1",
+        {
+            **_download_fields(_OLD_DOWNLOAD),
+            **_rendition("resVidMed", "master-video"),
+            **_rendition("resJPEGFull", "master-preview"),
+            "filenameEnc": {"type": "STRING", "value": _b64("test.HEIC")},
+        },
+    )
+    for name in ("first", "second"):
+        record = _ck_record(
+            "CPLAsset",
+            name,
+            {
+                **_rendition("resJPEGFull", name),
+                **_rendition("resVidMed", f"{name}-video"),
+                **_rendition("resOriginal", "wrong"),
+            },
+        )
+        photo = PhotoAsset(cast(PhotosService, None), master, record)
+        assert photo.download_url() == _OLD_DOWNLOAD
+        assert photo.download_url("adjusted") == name
+        assert photo.resources["adjusted"].width == 1
+        assert photo.resources["adjusted"].filename == "test-adjusted.JPG"
+        assert photo.download_url("adjusted_video") == f"{name}-video"
+        assert photo.download_url("medium_video") == f"{name}-video"
+        assert photo.resources["adjusted_video"].filename == "test-adjusted.MOV"
+        assert photo.has_unarchived_components
+    unedited = PhotoAsset(
+        cast(PhotosService, None), master, _ck_record("CPLAsset", "third")
+    )
+    assert unedited.download_url("adjusted") is None
+    assert unedited.download_url("adjusted_video") is None
+    assert unedited.download_url("medium_video") == "master-video"
+
+
+def test_adjusted_movie_and_untyped_live_resources() -> None:
+    """An edited movie remains a movie and untyped companions use MOV."""
+    movie = _asset(
+        {"itemType": {"type": "STRING", "value": "public.mpeg-4"}},
+        _rendition("resVidFull", "movie"),
+    )
+    assert movie.download_url("adjusted") == "movie"
+    assert not movie.is_live_photo
+    assert movie.has_unarchived_components
+    fields = {**_rendition("resJPEGFull", "still"), **_rendition("resVidMed", "video")}
+    del fields["resJPEGFullFileType"]
+    del fields["resVidMedFileType"]
+    photo = _asset(_download_fields(_OLD_DOWNLOAD), fields)
+    assert photo.is_live_photo
+    assert photo.resources["adjusted"].filename.endswith("-adjusted.JPG")
+    assert photo.resources["adjusted_video"].filename.endswith("-adjusted.MOV")
+
+
+@pytest.mark.parametrize(
+    ("key", "prefix"), [("adjusted", "resJPEGFull"), ("adjusted_video", "resVidMed")]
+)
+def test_refresh_adjusted_resource(key: str, prefix: str) -> None:
+    """HTTP 410 refresh resolves the requested edit from the paired asset."""
+    photo, download, _, _, asset = _expired_download_case()
+    for record, url in ((photo.asset_record, _OLD_DOWNLOAD), (asset, _NEW_DOWNLOAD)):
+        fields = {**_rendition("resJPEGFull", "still"), **_rendition(prefix, url)}
+        record.fields.update(_ck_record("CPLAsset", "asset-1", fields).fields)
+    assert photo.download(key) == b"photo bytes"
+    assert [call.args[0] for call in download.download_asset_bytes.call_args_list] == [
+        _OLD_DOWNLOAD,
+        _NEW_DOWNLOAD,
+    ]
+
+
+def test_refresh_cannot_substitute_master_for_asset() -> None:
+    """A matching size and fingerprint cannot authorize changing source records."""
+    photo, download, _, master, _ = _expired_download_case()
+    photo.asset_record.fields.update(
+        _ck_record("CPLAsset", "asset-1", _thumb_fields(_OLD_DOWNLOAD)).fields
+    )
+    master.fields.update(
+        _ck_record("CPLMaster", "master-1", _thumb_fields(_NEW_DOWNLOAD)).fields
+    )
+    with pytest.raises(PhotosApiError, match="could not be refreshed"):
+        photo.download("thumb")
+    download.download_asset_bytes.assert_called_once()
+
+
+def test_edit_metadata_without_download_token() -> None:
+    """A missing download token cannot hide an indicated edit."""
+    photo = _asset(
+        _download_fields(_OLD_DOWNLOAD),
+        {"resJPEGFullWidth": {"type": "INT64", "value": 20}},
+    )
+    assert photo.has_adjusted_components
+    assert photo.has_unarchived_components
+    assert "adjusted" not in photo.resources

@@ -942,3 +942,73 @@ def test_photos_watch_progress_helpers_without_bound() -> None:
     messages = [call.args[0] for call in state.console.print.call_args_list]
     assert any("Starting photo watch run 1 " in message for message in messages)
     assert any("Waiting 5s before photo watch run 2" in message for message in messages)
+
+
+@pytest.mark.parametrize("command", ["sync", "watch"])
+def test_photos_repeated_sizes(command: str) -> None:
+    """Repeatable flags pass independent rendition selections to the SDK."""
+    fake_api = FakeAPI()
+    directory = TEST_ROOT / f"cov-renditions-{uuid4().hex}"
+    arguments = ["--iterations", "1"] if command == "watch" else []
+    with patch.object(
+        fake_api.photos, command, wraps=getattr(fake_api.photos, command)
+    ) as call:
+        result = invoke(
+            fake_api,
+            "photos",
+            command,
+            "--directory",
+            str(directory),
+            "--size",
+            "original",
+            "--size",
+            "medium",
+            "--live-photo-size",
+            "original",
+            "--live-photo-size",
+            "thumb",
+            "--strict-size",
+            "--skip-live-photo-videos",
+            *arguments,
+            output_format="json",
+        )
+    assert result.exit_code == 1
+    assert "rendition-unavailable" in result.stdout
+    options = call.call_args.args[0]
+    assert options.sizes == ("original", "medium")
+    assert options.live_photo_sizes == ("original", "thumb")
+    assert options.strict_size and options.skip_live_photo_videos
+
+
+def test_photos_text_reports_current_fallback() -> None:
+    """Even a previously downloaded fallback retains its actual quality in text."""
+    fake_api = FakeAPI()
+    directory = TEST_ROOT / f"cov-fallback-{uuid4().hex}"
+    for _ in range(2):
+        result = invoke(
+            fake_api, "photos", "sync", "--directory", str(directory), "--size", "thumb"
+        )
+        assert result.exit_code == 0
+        assert "requested: thumb, actual: original" in result.stdout
+
+
+@pytest.mark.parametrize("command", ["sync", "watch"])
+def test_photos_strict_names_omit_missing_renditions(command: str) -> None:
+    """Never advertise a nonexistent rendition as a filename-only export."""
+    fake_api = FakeAPI()
+    directory = TEST_ROOT / f"cov-missing-{uuid4().hex}"
+    arguments = ["--iterations", "1"] if command == "watch" else []
+    result = invoke(
+        fake_api,
+        "photos",
+        command,
+        "--directory",
+        str(directory),
+        "--size",
+        "thumb",
+        "--strict-size",
+        "--only-print-filenames",
+        *arguments,
+    )
+    assert result.exit_code == 1
+    assert "img.jpg" not in result.stdout
