@@ -125,11 +125,17 @@ underscore. Media filenames and their sidecars use the same sanitized paths.
 Filename collisions between managed resources continue to receive unique
 suffixes.
 
+Generated names use a conservative 255-byte component limit, including
+decomposed Unicode. Long names retain a readable prefix and stable digest;
+media names leave room for file extensions, collision suffixes and XMP
+sidecars. Existing tracked names are not renamed. If the destination cannot
+represent a tracked path, sync reports it as unsafe and leaves it untouched.
+
 Previously tracked non-portable paths are reported as unsafe and left untouched.
 Use a new destination to export these assets with portable names; existing
 files are never renamed automatically. Explicit standalone download destinations
-and the original names exposed by the SDK are unchanged. Filesystem length
-limits still apply.
+and the original names exposed by the SDK are unchanged. Overall path length
+and any stricter destination filesystem limits still apply.
 
 ### Safe sync and retention
 

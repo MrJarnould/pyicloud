@@ -7,6 +7,7 @@ from __future__ import annotations
 import base64
 from collections.abc import Generator, Iterator
 from contextlib import contextmanager
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 import errno
 import os
@@ -16,6 +17,7 @@ import stat
 import struct
 import tempfile
 from typing import Any, cast
+import unicodedata
 from unittest.mock import patch
 
 import pytest
@@ -2752,3 +2754,194 @@ def test_portable_live_photo_pair_and_sidecar() -> None:
         assert (folder / "_NUL.jpg").is_file()
         assert (folder / "_NUL.mov").is_file()
         assert (folder / "_NUL.jpg.xmp").is_file()
+
+
+@pytest.mark.parametrize("stem", ["a" * 300, "é" * 180, "📷" * 120])
+def test_long_photo_names_are_stable_with_collisions(stem: str) -> None:
+    """Shorten names without losing suffixes, sidecars or distinct identities."""
+    with _review_temp() as folder:
+        assets = [
+            DummyAsset("abcdefgh-one", f"{stem}.jpg"),
+            DummyAsset("abcdefgh-two", f"{stem}.jpg"),
+            DummyAsset("abcdefgh-three", f"{stem}.jpg"),
+            DummyAsset("different", f"{stem}last.jpg"),
+        ]
+        preview = _sync_case(folder, assets, dry_run=True, xmp_sidecar=True)
+        paths = [item.path for item in preview.items]
+        assert len(paths) == len(set(paths)) == len(assets)
+        assert all(path.endswith(".jpg") for path in paths)
+        assert all(len((path + ".xmp").encode()) <= 255 for path in paths)
+        assert all(
+            len(unicodedata.normalize("NFD", path + ".xmp").encode()) <= 255
+            for path in paths
+        )
+        assert "_abcdefgh_2.jpg" in paths[2]
+        assert paths[0] != paths[3]
+        assert not any(folder.iterdir())
+        result = _sync_case(folder, assets, xmp_sidecar=True)
+        assert result.downloaded_count == len(assets)
+        assert [item.path for item in result.items] == paths
+        for asset, path in zip(assets, paths, strict=True):
+            assert (folder / path).read_bytes() == f"{asset.id}:original".encode()
+            assert (folder / (path + ".xmp")).is_file()
+            assert asset.filename.startswith(stem)
+        rerun = _sync_case(folder, assets, "2", xmp_sidecar=True)
+        assert rerun.downloaded_count == 0
+        assert [item.path for item in rerun.items] == paths
+
+
+def test_long_live_photo_and_generated_folder() -> None:
+    """Keep long still and motion stems paired despite unequal extensions."""
+    with _review_temp() as folder:
+        asset = _live_sync_asset()
+        stem = "é" * 180
+        asset.resources["original"].filename = stem + ".HEIC"
+        asset.resources["original_video"].filename = stem + ".MOV"
+        options: dict[str, Any] = {"folder_structure": "d" * 300, "xmp_sidecar": True}
+        result = _sync_case(folder, [asset], **options)
+        assert result.downloaded_count == 2
+        still, motion = (Path(item.path) for item in result.items)
+        assert still.parent == motion.parent
+        assert still.stem == motion.stem
+        assert still.suffix == ".HEIC"
+        assert motion.suffix == ".MOV"
+        assert len(still.parent.name.encode()) <= 255
+        assert (folder / (str(still) + ".xmp")).is_file()
+
+
+def test_long_extension_is_bounded() -> None:
+    """Unusual source extensions must not overflow staging filenames."""
+    with _review_temp() as folder:
+        asset = DummyAsset("a", "photo." + "a" * 350)
+        result = _sync_case(folder, [asset], xmp_sidecar=True)
+        assert result.downloaded_count == 1
+        path = result.items[0].path
+        assert len(path.encode()) + len(".xmp") <= 255
+        assert (folder / path).read_bytes() == b"a:original"
+        assert (folder / (path + ".xmp")).is_file()
+
+
+def test_long_filename_collision_preserves_occupied_file() -> None:
+    """Allocate another bounded name if the shortened path is already occupied."""
+    with _review_temp() as folder:
+        asset = DummyAsset("a", "a" * 300 + ".jpg")
+        preview = _sync_case(folder, [asset], dry_run=True)
+        initial = preview.items[0].path
+        (folder / initial).write_bytes(b"existing photo")
+        result = _sync_case(folder, [asset])
+        candidate = result.items[0].path
+        assert result.downloaded_count == 1
+        assert candidate != initial
+        assert candidate.endswith("_a.jpg")
+        assert (folder / candidate).read_bytes() == b"a:original"
+        assert (folder / initial).read_bytes() == b"existing photo"
+
+
+def test_overlong_legacy_path_is_not_renamed() -> None:
+    """A previously tracked path that the OS rejects is left untouched."""
+    with _review_temp() as folder:
+        asset = DummyAsset("a", "a.jpg")
+        result = _sync_case(folder, [asset])
+        with SQLitePhotoSyncState(Path(result.state_path)) as state:
+            entry = state.get_resource("a", "original")
+            assert entry is not None
+            state.upsert_resource(replace(entry, relative_path="a" * 300 + ".jpg"))
+        result = _sync_case(folder, [asset], "2")
+        assert result.downloaded_count == 0
+        assert result.items[0].reason == "unsafe-path"
+        assert (folder / "a.jpg").read_bytes() == b"a:original"
+        with SQLitePhotoSyncState(Path(result.state_path)) as state:
+            saved = state.get_resource("a", "original")
+            assert saved is not None
+            assert saved.relative_path == "a" * 300 + ".jpg"
+
+
+def test_shortened_unicode_aliases_are_distinct() -> None:
+    """Canonical equivalents still collide and receive different export paths."""
+    with _review_temp() as folder:
+        stem = "é" * 180
+        assets = [
+            DummyAsset("first", stem + ".jpg"),
+            DummyAsset("second", unicodedata.normalize("NFD", stem) + ".jpg"),
+        ]
+        result = _sync_case(folder, assets)
+        assert result.downloaded_count == 2
+        first, second = [item.path for item in result.items]
+        assert second == first.removesuffix(".jpg") + "_second.jpg"
+        assert (folder / first).read_bytes() == b"first:original"
+        assert (folder / second).read_bytes() == b"second:original"
+
+
+def test_collision_on_existing_legacy_length_leaves_room_for_suffix() -> None:
+    """Collision allocation must also bound a legacy-sized base filename."""
+    candidate = "a" * 251 + ".jpg"
+    path = sync_module._unique_relative_path(
+        candidate=candidate,
+        asset_id="abcdefgh-1234",
+        resource_key="original",
+        reserved_paths={candidate},
+        tracked_paths={},
+    )
+    assert path.endswith("_abcdefgh.jpg")
+    assert len((path + ".xmp").encode()) <= 255
+
+
+def test_blocked_folder_does_not_abort_unrelated_exports() -> None:
+    """A non-directory parent is unsafe, but other assets can still sync."""
+    with _review_temp() as folder:
+        first = DummyAsset(
+            "a", "a.jpg", asset_date=datetime(2024, 1, 1, tzinfo=timezone.utc)
+        )
+        second = DummyAsset(
+            "b", "b.jpg", asset_date=datetime(2025, 1, 1, tzinfo=timezone.utc)
+        )
+        (folder / "2024").write_bytes(b"existing file")
+        result = _sync_case(folder, [first, second], folder_structure="%Y")
+        assert result.downloaded_count == 1
+        assert result.items[0].reason == "unsafe-path"
+        assert (folder / "2024").read_bytes() == b"existing file"
+        assert (folder / "2025" / "b.jpg").read_bytes() == b"b:original"
+        with SQLitePhotoSyncState(Path(result.state_path)) as state:
+            assert state.get_sync_cursor() is None
+
+
+def test_collision_path_filesystem_error_is_not_fatal() -> None:
+    """If the collision name cannot fit the destination, skip only that asset."""
+    with _review_temp() as folder:
+        (folder / "a.jpg").write_bytes(b"existing photo")
+        original = Path.lstat
+
+        def limited_lstat(path: Path) -> os.stat_result:
+            if path.name == "a_a.jpg":
+                raise OSError(errno.ENAMETOOLONG, "Path too long")
+            return original(path)
+
+        with patch.object(Path, "lstat", limited_lstat):
+            result = _sync_case(
+                folder, [DummyAsset("a", "a.jpg"), DummyAsset("b", "b.jpg")]
+            )
+        assert result.downloaded_count == 1
+        assert result.items[0].reason == "unsafe-path"
+        assert (folder / "a.jpg").read_bytes() == b"existing photo"
+        assert (folder / "b.jpg").read_bytes() == b"b:original"
+        with SQLitePhotoSyncState(Path(result.state_path)) as state:
+            assert state.get_sync_cursor() is None
+
+
+def test_unexpected_path_error_is_not_reported_as_a_collision() -> None:
+    """Never hide storage failure as a normal filename conflict."""
+    with (
+        _review_temp() as folder,
+        patch.object(Path, "lstat", side_effect=OSError(errno.EIO, "I/O error")),
+        pytest.raises(OSError, match="I/O error"),
+    ):
+        sync_module._occupied(folder, "photo.jpg")
+
+
+def test_surrogate_in_source_filename_is_sanitized() -> None:
+    """An invalid Unicode scalar cannot reach filesystem encoding."""
+    with _review_temp() as folder:
+        asset = DummyAsset("a", "photo\ud800.jpg")
+        result = _sync_case(folder, [asset])
+        assert result.downloaded_count == 1
+        assert result.items[0].path == "photo-.jpg"

@@ -19,6 +19,8 @@ Releases from `2.0.0b6` up to `2.7.0` follow [Semantic Versioning](https://semve
 
 ### Fixed
 
+- Shorten long generated Photos filenames and folders deterministically, reserving room for media extensions, collision suffixes and XMP sidecars. Preserve tracked files and report paths the filesystem cannot represent.
+
 - Generate Windows-compatible Photos sync filenames and folders without overwriting existing files.
 
 - Photos sync rechecks inventory stability before deletion and preserves files when zone identity, checksums or requested metadata cannot be verified.

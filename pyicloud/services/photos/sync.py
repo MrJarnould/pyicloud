@@ -43,11 +43,16 @@ from .state import (
 DEFAULT_FOLDER_STRUCTURE = "none"
 PRIMARY_SYNC_VERSIONS = {"original", "medium", "thumb"}
 LIVE_PHOTO_SYNC_VERSIONS = {"original", "medium", "thumb"}
-UNSAFE_PATH_COMPONENT_CHARS = re.compile(r'[\x00-\x1f/\\:<>"|?*]+')
+UNSAFE_PATH_COMPONENT_CHARS = re.compile(r'[\x00-\x1f\ud800-\udfff/\\:<>"|?*]+')
 WINDOWS_DEVICE_NAME = re.compile(
     r"(?:CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|COM[1-9¹²³]|LPT[1-9¹²³])",
     re.IGNORECASE,
 )
+# Use a conservative cross-platform component budget, including decomposed UTF-8.
+_MAX_COMPONENT_BYTES = 255
+_MAX_EXTENSION_BYTES = 32
+# Leave room for quality labels and ordinary collision discriminators.
+_MEDIA_NAME_RESERVE = 28
 _LOGGER = logging.getLogger(__name__)
 
 
@@ -479,18 +484,26 @@ def run_photo_sync(  # noqa: S3776
                 if manifest is not None and target_path.exists():
                     asset_ready_for_delete = False
                 # Never replace an occupied path, including a locally edited file.
-                relative_path = _unique_relative_path(
-                    candidate=relative_path,
-                    asset_id=asset.id,
-                    resource_key=resource_key,
-                    reserved_paths=reserved_paths,
-                    tracked_paths=tracked_paths,
-                    directory=options.directory,
-                    path_available=partial(
-                        _claim_available, registry, claimant=claimant
-                    ),
-                )
-                target_path = _safe_target_path(options.directory, relative_path)
+                try:
+                    relative_path = _unique_relative_path(
+                        candidate=relative_path,
+                        asset_id=asset.id,
+                        resource_key=resource_key,
+                        reserved_paths=reserved_paths,
+                        tracked_paths=tracked_paths,
+                        directory=options.directory,
+                        path_available=partial(
+                            _claim_available, registry, claimant=claimant
+                        ),
+                    )
+                    target_path = _safe_target_path(options.directory, relative_path)
+                except PhotosServiceException:
+                    _record_skip(
+                        result, asset.id, resource_key, relative_path, "unsafe-path"
+                    )
+                    asset_ready_for_delete = False
+                    sync_complete = False
+                    continue
                 reserved_paths.add(_path_key(relative_path))
                 asset_paths.append(relative_path)
                 action = "listed" if options.only_print_filenames else "downloaded"
@@ -813,7 +826,7 @@ def _can_short_circuit(  # noqa: S3776
     for entry in state.iter_resources():
         try:
             path = _safe_target_path(directory, entry.relative_path)
-        except PhotosServiceException:
+        except (OSError, PhotosServiceException):
             return False
         if entry.edited or not _verified_file(path, entry):
             return False
@@ -975,14 +988,16 @@ def _unique_relative_path(
     ):
         return candidate
     path = PurePosixPath(candidate)
-    stem = path.stem
-    suffix = path.suffix
     parent = path.parent
-    discriminator = _sanitize_path_component(asset_id[:8], fallback="asset")
+    discriminator = _shorten_component(
+        _sanitize_path_component(asset_id[:8], fallback="asset"), 16
+    )
     index = 1
     while True:
         suffix_bits = f"_{discriminator}" if index == 1 else f"_{discriminator}_{index}"
-        next_path = (parent / f"{stem}{suffix_bits}{suffix}").as_posix()
+        next_path = (
+            parent / _bounded_filename(path.name, addition=suffix_bits)
+        ).as_posix()
         owner = tracked_paths.get(_path_key(next_path))
         if (
             not _occupied(directory, next_path)
@@ -994,10 +1009,55 @@ def _unique_relative_path(
         index += 1
 
 
+def _component_bytes(value: str) -> int:
+    """Budget for both composed and decomposed UTF-8 filesystem names."""
+    return max(
+        len(value.encode("utf-8")),
+        len(unicodedata.normalize("NFD", value).encode("utf-8")),
+    )
+
+
+def _shorten_component(value: str, budget: int) -> str:
+    """Preserve a recognizable prefix and a stable digest within a byte limit."""
+    if _component_bytes(value) <= budget:
+        return value
+    normalized = unicodedata.normalize("NFC", value)
+    digest = hashlib.sha256(normalized.encode("utf-8")).hexdigest()[:12]
+    tail = f"-{digest}"
+    remaining = budget - len(tail)
+    prefix: list[str] = []
+    for character in normalized:
+        remaining -= _component_bytes(character)
+        if remaining < 0:
+            break
+        prefix.append(character)
+    return "".join(prefix).rstrip(" .") + tail
+
+
+def _bounded_filename(filename: str, *, addition: str = "", reserve: int = 0) -> str:
+    """Keep filename additions, common extensions and room for an XMP sidecar."""
+    path = PurePosixPath(filename)
+    extension = path.suffix
+    if _component_bytes(extension) > _MAX_EXTENSION_BYTES:
+        extension = "." + _shorten_component(extension[1:], _MAX_EXTENSION_BYTES - 1)
+    # JPEG, HEIC and MOV use the same stem budget so Live Photo names stay paired.
+    budget = (
+        _MAX_COMPONENT_BYTES
+        - len(".xmp")
+        - max(8, _component_bytes(extension))
+        - _component_bytes(addition)
+        - reserve
+    )
+    return f"{_shorten_component(path.stem, budget)}{addition}{extension}"
+
+
 def _safe_resource_filename(resource: PhotoResource) -> str:
     filename = str(getattr(resource, "filename", "") or "photo")
     filename = PurePosixPath(filename.replace("\\", "/")).name
-    return _sanitize_path_component(filename, fallback="photo")
+    return _bounded_filename(
+        _sanitize_path_component(filename, fallback="photo"),
+        reserve=_MEDIA_NAME_RESERVE,
+    )
 
 
 def _safe_relative_folder(folder: str) -> str:
@@ -1005,7 +1065,11 @@ def _safe_relative_folder(folder: str) -> str:
     for part in PurePosixPath(folder.replace("\\", "/")).parts:
         if part in {"", ".", "..", "/"}:
             continue
-        parts.append(_sanitize_path_component(part, fallback="folder"))
+        parts.append(
+            _shorten_component(
+                _sanitize_path_component(part, fallback="folder"), _MAX_COMPONENT_BYTES
+            )
+        )
     if not parts:
         return ""
     return PurePosixPath(*parts).as_posix()
@@ -1053,6 +1117,7 @@ def _safe_target_path(directory: Path, relative_path: str) -> Path:
         ) from exc
     if target != base / relative_path:
         raise PhotosServiceException(f"Refusing redirected sync path: {relative_path}")
+    _occupied(base, relative_path)
     return target
 
 
@@ -1082,7 +1147,18 @@ def _occupied(directory: Path | None, relative_path: str) -> bool:
     if directory is None:
         return False
     path = directory / relative_path
-    return path.exists() or path.is_symlink()
+    try:
+        path.lstat()
+    except FileNotFoundError:
+        return False
+    except OSError as exc:
+        if exc.errno not in {errno.ENAMETOOLONG, errno.ENOTDIR}:
+            raise
+        raise PhotosServiceException(
+            "Photos path exceeds filesystem limits or has a non-directory parent: "
+            f"{relative_path}"
+        ) from exc
+    return True
 
 
 def _verified_file(path: Path, entry: SyncedPhotoResource) -> bool:
