@@ -77,7 +77,7 @@ class DummyAlbumContainer(list["DummyAlbum"]):
         if name is None:
             return None
         for album in self:
-            if album.name == name:
+            if name in (album.name, album.fullname, album.id, f"id:{album.id}"):
                 return album
         return None
 
@@ -87,6 +87,7 @@ class DummyAlbum:
 
     def __init__(self, name: str, assets: list[DummyAsset]) -> None:
         self.name = name
+        self.id = f"album-{name}"
         self.fullname = f"/{name}"
         self._assets = assets
 

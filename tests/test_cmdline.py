@@ -12,7 +12,7 @@ import json
 from pathlib import Path
 import tempfile
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, cast
 from unittest.mock import MagicMock, PropertyMock, call, patch
 from uuid import uuid4
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -70,6 +70,7 @@ from pyicloud.services.photos import (
     run_photo_sync,
     watch_photo_sync,
 )
+from pyicloud.services.photos.service import AlbumContainer, BasePhotoAlbum
 from pyicloud.services.reminders import RemindersService
 from pyicloud.services.reminders.client import RemindersApiError, RemindersAuthError
 from pyicloud.services.reminders.models import (
@@ -230,7 +231,7 @@ class FakeAlbumContainer(list["FakePhotoAlbum"]):
         if name is None:
             return None
         for album in self:
-            if album.name == name:
+            if name in (album.name, album.fullname, album.id, f"id:{album.id}"):
                 return album
         return None
 
@@ -288,6 +289,7 @@ class FakePhotoAlbum:
 
     def __init__(self, name: str, photos: list[FakePhoto]) -> None:
         self.name = name
+        self.id = f"album-{name}"
         self.fullname = f"{name}"
         self._photos = photos
         self.date_ranges: list[tuple[datetime | None, datetime | None]] = []
@@ -7807,3 +7809,40 @@ def test_photos_watch_stops_on_uncertain_mutation_cli(output_format: str) -> Non
             watch.assert_called_once()
         else:
             sync.assert_called_once()
+
+
+def test_photos_album_identity_cli() -> None:
+    """CLI discovers album IDs and requires an unambiguous selection."""
+    fake_api = FakeAPI()
+    first = FakePhotoAlbum("Favorites", [FakePhoto("a", "a.jpg")])
+    first.id = "Favorites"
+    second = FakePhotoAlbum("Favorites", [FakePhoto("b", "b.jpg")])
+    second.id = "custom"
+    second.fullname = "Trips/Favorites"
+    folder = FakePhotoAlbum("Folder", [])
+    with patch.object(folder, "is_folder", True, create=True):
+        container = AlbumContainer([
+            cast(BasePhotoAlbum, album) for album in (first, second, folder)
+        ])
+        with (
+            patch.object(fake_api.photos, "albums", container),
+            patch.object(fake_api.photos.libraries["root"], "albums", container),
+        ):
+            results = _invoke(fake_api, "photos", "albums", output_format="json")
+            assert results.exit_code == 0
+            items = json.loads(results.stdout)
+            assert items[0]["id"] == "Favorites"
+            assert items[2]["is_folder"] is True
+            assert items[2]["count"] is None
+            ambiguous = _invoke(fake_api, "photos", "list", "--album", "Favorites")
+            assert ambiguous.exit_code == 1
+            assert "Ambiguous" in str(ambiguous.exception)
+            blocked = _invoke(fake_api, "photos", "list", "--album", "Folder")
+            assert blocked.exit_code == 1
+            assert "folders cannot be selected" in str(blocked.exception)
+            selected = _invoke(
+                fake_api, "photos", "list", "--album", "id:custom", output_format="json"
+            )
+            assert selected.exit_code == 0
+            assert "b.jpg" in selected.stdout
+            assert "a.jpg" not in selected.stdout

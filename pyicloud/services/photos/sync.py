@@ -36,7 +36,9 @@ from pyicloud.exceptions import (
     PyiCloudConnectionException,
 )
 
+from ._album_selection import require_selectable_album
 from ._dates import _date_bound_utc
+from ._zone_identity import bound_zone
 from .constants import (
     legacy_shared_stream_unsupported_message,
     unsupported_shared_library_album_message,
@@ -119,6 +121,17 @@ class PhotoSyncOptions:
     live_photo_sizes: tuple[str, ...] = ()
     strict_size: bool = False
     skip_live_photo_videos: bool = False
+    expected_album_state: str | None = field(default=None, repr=False)
+
+    def pin_watch_albums(self, ids: list[str], state_path: str) -> PhotoSyncOptions:
+        """Keep later watch iterations on the initially resolved album records."""
+        if not ids:
+            return self
+        return replace(
+            self,
+            albums=tuple(f"id:{album_id}" for album_id in ids),
+            expected_album_state=state_path,
+        )
 
     def primary_sizes(self) -> tuple[str, ...]:
         """Return primary selections in stable order."""
@@ -165,12 +178,24 @@ class PhotoSyncOptions:
 
         return tuple(sorted(album for album in self.albums if album))
 
-    def target_payload(self) -> dict[str, Any]:
-        """Return the persisted sync-target identity payload."""
+    def target_payload(
+        self,
+        *,
+        album_ids: tuple[str, ...] | None = None,
+        album_scope: str | None = None,
+    ) -> dict[str, Any]:
+        """Return the target identity, using resolved album IDs when provided."""
 
         return {
             "library": self.library,
-            "albums": self.normalized_albums(),
+            "albums": self.normalized_albums()
+            if album_ids is None
+            else tuple(sorted(set(album_ids))),
+            **(
+                {"album_identity": "record-id-v1", "album_scope": album_scope}
+                if album_ids
+                else {}
+            ),
             "directory": str(self.directory.resolve()),
             "size": self.size,
             "live_photo_size": self.live_photo_size,
@@ -182,17 +207,29 @@ class PhotoSyncOptions:
             **self.selection_payload(),
         }
 
-    def target_key(self) -> str:
+    def target_key(
+        self,
+        *,
+        album_ids: tuple[str, ...] | None = None,
+        album_scope: str | None = None,
+    ) -> str:
         """Return a stable identifier for the current sync target."""
 
         payload = json.dumps(
-            self.target_payload(), sort_keys=True, separators=(",", ":")
+            self.target_payload(album_ids=album_ids, album_scope=album_scope),
+            sort_keys=True,
+            separators=(",", ":"),
         )
         digest = hashlib.sha1(payload.encode("utf-8")).hexdigest()[:12]  # nosec B324
         album_label = "all"
         if self.albums:
             album_label = "-".join(
-                _sanitize_name(name) for name in self.normalized_albums()
+                _sanitize_name(name)
+                for name in (
+                    self.normalized_albums()
+                    if album_ids is None
+                    else tuple(sorted(set(album_ids)))
+                )
             )
             album_label = album_label[:48] or "albums"
         return f"{_sanitize_name(self.library)}-{album_label}-{digest}"
@@ -202,10 +239,18 @@ class PhotoSyncOptions:
 
         return self.state_dir or self.directory / SYNC_STATE_DIRECTORY
 
-    def state_path(self) -> Path:
+    def state_path(
+        self,
+        *,
+        album_ids: tuple[str, ...] | None = None,
+        album_scope: str | None = None,
+    ) -> Path:
         """Return the SQLite path for this sync target."""
 
-        return self.state_root() / f"{self.target_key()}.sqlite3"
+        return (
+            self.state_root()
+            / f"{self.target_key(album_ids=album_ids, album_scope=album_scope)}.sqlite3"
+        )
 
 
 @dataclass(slots=True)
@@ -252,6 +297,7 @@ class PhotoSyncResult:
     failed_count: int = 0
     complete: bool = True
     completion_reason: str | None = None
+    album_ids: list[str] = field(default_factory=list)
 
     def as_dict(self) -> dict[str, Any]:
         """Return a JSON-friendly summary payload."""
@@ -261,6 +307,7 @@ class PhotoSyncResult:
             "state_path": self.state_path,
             "library": self.library,
             "albums": self.albums,
+            "album_ids": self.album_ids,
             "sync_cursor": self.sync_cursor,
             "short_circuited": self.short_circuited,
             "downloaded_count": self.downloaded_count,
@@ -293,6 +340,7 @@ def watch_photo_sync(
     completed = 0
     while iterations is None or completed < iterations:
         result = run_photo_sync(service, options)
+        options = options.pin_watch_albums(result.album_ids, result.state_path)
         yield result
         if result.completion_reason == "remote-deletion-uncertain":
             return
@@ -421,19 +469,40 @@ def run_photo_sync(  # noqa: S3776
         raise PhotosServiceException(
             "Automatic deletion requires an identified account."
         )
+    selected_library = (
+        _resolve_library(service, options.library) if options.albums else None
+    )
+    preflight_cursor = (
+        _sync_cursor(selected_library, service) if options.albums else None
+    )
+    selected_albums = _resolve_sync_albums(selected_library, options)
+    album_ids = tuple(album.id for album in selected_albums)
+    album_scope = _album_sync_scope(selected_library) if album_ids else None
+    state_path = options.state_path(
+        album_ids=album_ids or None, album_scope=album_scope
+    )
+    if (
+        options.expected_album_state is not None
+        and str(state_path) != options.expected_album_state
+    ):
+        raise PhotosServiceException(
+            "Photos watch album identity changed; restart watch."
+        )
+
     new_parents = _missing_parents(options.directory)
     if not preview:
         options.directory.mkdir(parents=True, exist_ok=True)
     result = PhotoSyncResult(
         directory=str(options.directory),
-        state_path=str(options.state_path()),
+        state_path=str(state_path),
         library=options.library,
         albums=list(options.normalized_albums()),
+        album_ids=list(album_ids),
     )
 
     state_backend = create_photo_sync_state(
-        options.state_path(),
-        ephemeral=preview and not options.state_path().exists(),
+        state_path,
+        ephemeral=preview and not state_path.exists(),
         preview=preview,
     )
 
@@ -450,9 +519,17 @@ def run_photo_sync(  # noqa: S3776
     ):
         if not state.bind_owner(owner):
             raise PhotosServiceException("Photo sync state belongs to another account.")
-        selected_library = _resolve_library(service, options.library)
-        scope = _claim_scope(options, owner, selected_library)
+        if selected_library is None:
+            selected_library = _resolve_library(service, options.library)
+        scope = _claim_scope(options, owner, selected_library, state_path=state_path)
         current_cursor = _sync_cursor(selected_library, service)
+        if options.albums and (
+            current_cursor != preflight_cursor
+            or _album_sync_scope(selected_library) != album_scope
+        ):
+            raise PhotosServiceException(
+                "Photos inventory changed during album selection; retry sync."
+            )
         result.sync_cursor = current_cursor
         sync_complete = True
         tracked_resources = list(state.iter_resources())
@@ -494,7 +571,13 @@ def run_photo_sync(  # noqa: S3776
         )
 
         incomplete: list[str] = []
-        assets = _iter_sync_assets(service, selected_library, options, incomplete)
+        assets = _iter_sync_assets(
+            service,
+            selected_library,
+            options,
+            incomplete,
+            selected_albums=selected_albums,
+        )
         lower, upper = _date_bound_utc(options.since), _date_bound_utc(options.until)
         pending: list[_RetentionCandidate] = []
         for asset in assets:
@@ -862,7 +945,9 @@ def run_photo_sync(  # noqa: S3776
             if not current_cursor:
                 sync_complete = False
                 result.completion_reason = "missing-cursor"
-            elif _sync_cursor(selected_library, service) != current_cursor:
+            elif _sync_cursor(selected_library, service) != current_cursor or (
+                album_ids and _album_sync_scope(selected_library) != album_scope
+            ):
                 sync_complete = False
                 result.completion_reason = "inventory-changed"
         if pending:
@@ -880,7 +965,9 @@ def run_photo_sync(  # noqa: S3776
                     continue
                 # A previous removal can also advance the zone. Do not adopt a
                 # new cursor without a fresh inventory.
-                if _sync_cursor(selected_library, service) != current_cursor:
+                if _sync_cursor(selected_library, service) != current_cursor or (
+                    album_ids and _album_sync_scope(selected_library) != album_scope
+                ):
                     sync_complete = False
                     _record_skip(
                         result, asset.id, "remote", asset.filename, "unstable-inventory"
@@ -1030,33 +1117,62 @@ def _scan_album(album: Any, incomplete: list[str] | None) -> Iterator[Any]:
         incomplete.append(getattr(album, "name", "All Photos"))
 
 
-def _iter_sync_assets(  # noqa: S3776
-    service: Any,
+def _album_sync_scope(library: Any) -> str | None:
+    """Identify the observed database and zone for zone-local album IDs."""
+    zone = getattr(library, "zone_id", None)
+    if not isinstance(zone, dict):
+        return None
+    if getattr(library, "service", None) is not None:
+        zone = bound_zone(library)
+    if not zone.get("zoneName"):
+        raise PhotosServiceException("Cannot verify the Photos album zone.")
+    return json.dumps([getattr(library, "database_scope", None), zone], sort_keys=True)
+
+
+def _resolve_sync_albums(library: Any, options: PhotoSyncOptions) -> tuple[Any, ...]:
+    """Resolve the complete selection against one fresh library listing."""
+    if not options.albums:
+        return ()
+    if any(not name for name in options.albums):
+        raise PhotosServiceException("Photo album selectors cannot be empty.")
+    refresh = getattr(library, "refresh_albums", None)
+    container = refresh() if callable(refresh) else getattr(library, "albums", None)
+    if container is None or not hasattr(container, "find"):
+        raise PhotosServiceException(
+            f"Photo library '{options.library}' does not support album-based sync."
+        )
+    selected: dict[str, Any] = {}
+    for name in options.normalized_albums():
+        album = require_selectable_album(container.find(name))
+        if album is None:
+            if getattr(library, "scope", None) == "shared-library":
+                raise PhotosServiceException(
+                    unsupported_shared_library_album_message(options.library, name)
+                )
+            raise PhotosServiceException(f"No album named '{name}' was found.")
+        album_id = getattr(album, "id", None)
+        if not isinstance(album_id, str) or not album_id:
+            raise PhotosServiceException("Selected photo album has no stable ID.")
+        selected[album_id] = album
+    return tuple(selected[key] for key in sorted(selected))
+
+
+def _iter_sync_assets(
+    _service: Any,
     library: Any,
     options: PhotoSyncOptions,
     incomplete: list[str] | None = None,
+    *,
+    selected_albums: tuple[Any, ...] | None = None,
 ) -> Iterator[Any]:
     seen: set[str] = set()
-    album_names = options.normalized_albums()
-    if album_names:
-        album_container = getattr(library, "albums", getattr(service, "albums", None))
-        if album_container is None or not hasattr(album_container, "find"):
-            raise PhotosServiceException(
-                f"Photo library '{options.library}' does not support album-based sync."
-            )
-        for album_name in album_names:
-            album = album_container.find(album_name)
-            if album is None:
-                if getattr(library, "scope", None) == "shared-library":
-                    raise PhotosServiceException(
-                        unsupported_shared_library_album_message(
-                            options.library,
-                            album_name,
-                        )
-                    )
-                raise PhotosServiceException(
-                    f"No album named '{album_name}' was found."
-                )
+    if options.albums:
+        albums = (
+            _resolve_sync_albums(library, options)
+            if selected_albums is None
+            else selected_albums
+        )
+        for album in albums:
             for asset in _scan_album(album, incomplete):
                 if asset.id in seen:
                     continue
@@ -1774,9 +1890,15 @@ def _path_key(relative_path: str) -> str:
     return unicodedata.normalize("NFC", relative_path).casefold()
 
 
-def _claim_scope(options: PhotoSyncOptions, owner: str | None, library: Any) -> str:
+def _claim_scope(
+    options: PhotoSyncOptions,
+    owner: str | None,
+    library: Any,
+    *,
+    state_path: Path | None = None,
+) -> str:
     """Bind new shared file claims to the database and full observed zone."""
-    parts: list[Any] = [str(options.state_path().resolve()), owner]
+    parts: list[Any] = [str((state_path or options.state_path()).resolve()), owner]
     if getattr(library, "scope", None) == "shared-library":
         parts.extend([
             getattr(library, "database_scope", None),

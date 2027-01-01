@@ -167,10 +167,13 @@ def normalize_drive_node(node: Any) -> dict[str, Any]:
 def normalize_album(album: Any) -> dict[str, Any]:
     """Normalize a photo album."""
 
+    is_folder = getattr(album, "is_folder", False) is True
     return {
+        "id": getattr(album, "id", None),
         "name": album.name,
         "full_name": album.fullname,
-        "count": len(album),
+        "is_folder": is_folder,
+        "count": None if is_folder else len(album),
     }
 
 
@@ -249,6 +252,7 @@ def normalize_photo_sync_result(result: Any) -> dict[str, Any]:
         "state_path": getattr(result, "state_path", None),
         "library": getattr(result, "library", None),
         "albums": list(getattr(result, "albums", []) or []),
+        "album_ids": list(getattr(result, "album_ids", []) or []),
         "sync_cursor": getattr(result, "sync_cursor", None),
         "short_circuited": getattr(result, "short_circuited", False),
         "complete": getattr(result, "complete", True),

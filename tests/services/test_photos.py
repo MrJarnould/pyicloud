@@ -2532,19 +2532,19 @@ def test_photos_service_upload_named_album() -> None:
     root_library = MagicMock(spec=PhotoLibrary)
     target_album = MagicMock(spec=PhotoAlbum)
     target_album.upload.return_value = MagicMock(spec=PhotoAsset)
-    root_library.albums.find.return_value = target_album
+    root_library.refresh_albums.return_value.find.return_value = target_album
     photos_service._root_library = root_library
 
     result = photos_service.upload("/path/to/photo.jpg", album="Favorites")
 
     assert result == target_album.upload.return_value
-    root_library.albums.find.assert_called_once_with("Favorites")
-    root_library.refresh_albums.assert_not_called()
+    root_library.refresh_albums.return_value.find.assert_called_once_with("Favorites")
+    root_library.refresh_albums.assert_called_once_with()
     target_album.upload.assert_called_once_with("/path/to/photo.jpg")
 
 
-def test_photos_service_upload_named_album_refreshes_after_cache_miss() -> None:
-    """Tests service-level named album uploads retry against a refreshed album view."""
+def test_photos_service_upload_named_album_uses_fresh_listing() -> None:
+    """Tests service-level named album uploads bypass a stale album view."""
 
     photos_service = PhotosService.__new__(PhotosService)
     root_library = MagicMock(spec=PhotoLibrary)
@@ -2561,7 +2561,7 @@ def test_photos_service_upload_named_album_refreshes_after_cache_miss() -> None:
     result = photos_service.upload("/path/to/photo.jpg", album="Favorites")
 
     assert result == target_album.upload.return_value
-    stale_albums.find.assert_called_once_with("Favorites")
+    stale_albums.find.assert_not_called()
     root_library.refresh_albums.assert_called_once_with()
     refreshed_albums.find.assert_called_once_with("Favorites")
     target_album.upload.assert_called_once_with("/path/to/photo.jpg")

@@ -44,6 +44,7 @@ from pyicloud.services.base import BaseService
 from pyicloud.session import PyiCloudSession
 
 from . import _transfer
+from ._album_selection import require_selectable_album
 from ._dates import _date_bound_utc
 from ._zone_identity import bound_zone, zone_cursor
 from .client import PhotosCloudKitClient
@@ -333,14 +334,28 @@ class AlbumContainer(Iterable["BasePhotoAlbum"]):
         return iter(self._albums.values())
 
     def __contains__(self, name: str) -> bool:
-        return self.find(name) is not None
+        if name.startswith("id:"):
+            return name[3:] in self._albums
+        return bool(self._matching_albums(name))
+
+    def _matching_albums(self, name: str) -> list[BasePhotoAlbum]:
+        return [
+            album
+            for album in self._albums.values()
+            if name in (album.id, album.fullname, album.name)
+        ]
 
     def find(self, name: str) -> BasePhotoAlbum | None:
-        """Find an album by its name or fullname."""
-        for album in self._albums.values():
-            if name in (album.fullname, album.name):
-                return album
-        return None
+        """Resolve an explicit ID or an unambiguous ID, name or full path."""
+        if name.startswith("id:"):
+            return self._albums.get(name[3:])
+        matches = self._matching_albums(name)
+        if len(matches) > 1:
+            raise PhotosServiceException(
+                f"Ambiguous photo album '{name}'. "
+                "Use id:<album ID> or a unique full path."
+            )
+        return matches[0] if matches else None
 
     def get(
         self,
@@ -1607,6 +1622,8 @@ def _in_date_range(
 class BasePhotoAlbum(Iterable["PhotoAsset"], ABC):
     """Abstract photo album."""
 
+    is_folder = False
+
     def __init__(
         self,
         library: BasePhotoLibrary,
@@ -2689,6 +2706,8 @@ class PhotoAlbum(BasePhotoAlbum):
 
 class PhotoAlbumFolder(PhotoAlbum):
     """A folder album."""
+
+    is_folder = True
 
     def upload(self, path: str) -> PhotoAsset | None:
         return None
@@ -3778,7 +3797,7 @@ class PhotosService(BaseService):
         Upload a file into the root library or a specific album.
 
         ``album`` may be omitted for the root library, provided as an album
-        object, or provided as an album name/fullname.
+        object, or provided as an album ID, name or full path.
         """
 
         if album is None:
@@ -3786,15 +3805,13 @@ class PhotosService(BaseService):
 
         album_obj: BasePhotoAlbum | None
         if isinstance(album, str):
-            album_obj = self.albums.find(album)
-            if album_obj is None:
-                album_obj = self._get_root_library().refresh_albums().find(album)
+            album_obj = self._get_root_library().refresh_albums().find(album)
             if album_obj is None:
                 raise PhotosServiceException(f"No album matched '{album}'")
         else:
             album_obj = album
 
-        return cast(PhotoAlbum, album_obj).upload(path)
+        return cast(PhotoAlbum, require_selectable_album(album_obj)).upload(path)
 
     def sync_cursor(self) -> str:
         """Return the root library's current sync cursor."""

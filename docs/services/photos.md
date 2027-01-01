@@ -116,6 +116,27 @@ originals or adjustment sidecars indicated by the master record. The
 `recorded_asset_date` and `recorded_added_date` properties return `None` when
 their timestamps are unavailable.
 
+### Select albums by stable identity
+
+Use `icloud photos albums` to discover record IDs and full folder paths.
+Album selectors accept a unique name, a unique full path (such as
+`Trips/France`), or an explicit `id:<album ID>`. Use the explicit ID when
+a name is shared by two albums or overlaps a smart album's ID. Folders
+cannot be selected as media albums.
+
+Sync validates every requested album before downloading any media.
+Aliases for the same album are deduplicated. Sync state uses the resolved
+album IDs and library zone rather than the supplied names, so renaming
+an album does not restart its sync. Watch pins those IDs for the lifetime
+of the watch and stops if the selected record or zone changes.
+
+JSON sync results include the resolved `album_ids` and authoritative
+`state_path`. Existing name-based album manifests are left untouched:
+their identity cannot be verified automatically. The first run using
+the new identity creates separate state and may download additional
+collision-safe copies rather than replacing existing files. All-library
+sync state is unchanged.
+
 ### Multiple renditions and exact quality
 
 The primary and companion size options can be repeated independently:

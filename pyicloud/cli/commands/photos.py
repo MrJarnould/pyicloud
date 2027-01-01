@@ -43,6 +43,7 @@ from pyicloud.services.photos import (
     PhotosSharedAlbumCopyError,
     PhotoSyncOptions,
 )
+from pyicloud.services.photos._album_selection import require_selectable_album
 from pyicloud.services.photos.adoption import adopt_photo_mirror
 from pyicloud.services.photos.constants import (
     legacy_shared_stream_unsupported_message,
@@ -139,6 +140,20 @@ def _album_lookup_error(library: Any, library_key: str, album_name: str) -> CLIA
     return CLIAbort(f"No album named '{album_name}' was found.")
 
 
+def _find_photo_album(container: Any, selector: str) -> Any:
+    """Resolve a selectable album, preserving actionable lookup errors."""
+    try:
+        return require_selectable_album(container.find(selector))
+    except PhotosServiceException as err:
+        raise CLIAbort(str(err)) from err
+
+
+def _find_library_album(library: Any, selector: str) -> Any:
+    refresh = getattr(library, "refresh_albums", None)
+    container = refresh() if callable(refresh) else library.albums
+    return _find_photo_album(container, selector)
+
+
 def _resolve_album(
     api: Any,
     photos: Any,
@@ -162,11 +177,15 @@ def _resolve_album(
     Raises:
         CLIAbort: If album resolution fails or constraints are violated
     """
+    if album == "":
+        raise CLIAbort("Photo album selectors cannot be empty.")
     if not shared_stream:
         library_obj = _resolve_cloudkit_photo_library(api, photos, library)
         album_obj = service_call(
             "Photos",
-            lambda: library_obj.albums.find(album) if album else library_obj.all,
+            lambda: (
+                _find_library_album(library_obj, album) if album else library_obj.all
+            ),
             account_name=api.account_name,
         )
 
@@ -176,7 +195,7 @@ def _resolve_album(
     elif album:
         album_obj = service_call(
             "Photos",
-            lambda: photos.shared_streams.find(album),
+            lambda: _find_photo_album(photos.shared_streams, album),
             account_name=api.account_name,
         )
         if album_obj is None:
@@ -283,6 +302,7 @@ def _render_photo_sync_result(
                 ("State Path", payload["state_path"]),
                 ("Library", payload["library"]),
                 ("Albums", ", ".join(payload["albums"]) or "(all photos)"),
+                ("Album IDs", ", ".join(payload.get("album_ids", []))),
                 ("Sync Cursor", payload["sync_cursor"] or ""),
                 ("Short Circuited", payload["short_circuited"]),
                 ("Complete", payload.get("complete", True)),
@@ -429,8 +449,17 @@ def photos_albums(
     state.console.print(
         console_table(
             "Photo Albums",
-            ["Name", "Full Name", "Count"],
-            [(album["name"], album["full_name"], album["count"]) for album in payload],
+            ["ID", "Name", "Full Name", "Type", "Count"],
+            [
+                (
+                    album["id"],
+                    album["name"],
+                    album["full_name"],
+                    "Folder" if album["is_folder"] else "Album",
+                    album["count"],
+                )
+                for album in payload
+            ],
         )
     )
 
@@ -471,8 +500,17 @@ def photos_shared_streams(
     state.console.print(
         console_table(
             "Shared Photo Streams",
-            ["Name", "Full Name", "Count"],
-            [(album["name"], album["full_name"], album["count"]) for album in payload],
+            ["ID", "Name", "Full Name", "Type", "Count"],
+            [
+                (
+                    album["id"],
+                    album["name"],
+                    album["full_name"],
+                    "Folder" if album["is_folder"] else "Album",
+                    album["count"],
+                )
+                for album in payload
+            ],
         )
     )
 
@@ -532,7 +570,9 @@ def photos_libraries(
 def photos_list(
     ctx: typer.Context,  # noqa: S107
     album: str | None = typer.Option(
-        None, "--album", help="Album name. Defaults to all photos."
+        None,
+        "--album",
+        help="Album ID, full path or unique name. Defaults to all photos.",
     ),
     library: str = typer.Option("root", "--library", help=_PHOTO_LIBRARY_KEY_HELP),
     shared_stream: bool = typer.Option(
@@ -726,7 +766,7 @@ def photos_get(
     album: str | None = typer.Option(
         None,
         "--album",
-        help="Album name to search before falling back to all photos.",
+        help="Album ID, full path or unique name to search.",
     ),
     shared_stream: bool = typer.Option(
         False, "--shared-stream", help=_PHOTO_SHARED_STREAM_HELP
@@ -877,7 +917,7 @@ def photos_download(
     album: str | None = typer.Option(
         None,
         "--album",
-        help="Album name to search before falling back to all photos.",
+        help="Album ID, full path or unique name to search.",
     ),
     shared_stream: bool = typer.Option(
         False, "--shared-stream", help=_PHOTO_SHARED_STREAM_HELP
@@ -959,7 +999,7 @@ def photos_sync(
     album: list[str] | None = typer.Option(
         None,
         "--album",
-        help="Album name to sync. Repeat to sync multiple albums.",
+        help="Album ID, full path or unique name. Repeat to sync multiple albums.",
     ),
     library: str = typer.Option("root", "--library", help=_PHOTO_LIBRARY_KEY_HELP),
     state_dir: Path | None = typer.Option(
@@ -1165,7 +1205,7 @@ def photos_sync(
     try:
         sync_result = service_call(
             "Photos",
-            lambda: photos.sync(options),
+            partial(photos.sync, options),
             account_name=api.account_name,
         )
     except PhotosServiceException as err:
@@ -1197,7 +1237,7 @@ def photos_watch(  # noqa: S3776
     album: list[str] | None = typer.Option(
         None,
         "--album",
-        help="Album name to sync. Repeat to sync multiple albums.",
+        help="Album ID, full path or unique name. Repeat to sync multiple albums.",
     ),
     library: str = typer.Option("root", "--library", help=_PHOTO_LIBRARY_KEY_HELP),
     state_dir: Path | None = typer.Option(
@@ -1462,11 +1502,14 @@ def photos_watch(  # noqa: S3776
             )
             sync_result = service_call(
                 "Photos",
-                lambda: photos.sync(options),
+                partial(photos.sync, options),
                 account_name=api.account_name,
             )
             completed_iterations += 1
             payload = normalize_photo_sync_result(sync_result)
+            options = options.pin_watch_albums(
+                payload["album_ids"], payload["state_path"]
+            )
             payload["iteration"] = completed_iterations
             had_failures |= bool(payload["failed_count"])
             if only_print_filenames:
