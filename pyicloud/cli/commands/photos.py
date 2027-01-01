@@ -210,6 +210,7 @@ def _build_photo_sync_options(
     screenshot_directory: str = "",
     live_photo_directory: str = "",
     xmp_only: bool = False,
+    latest: int | None = None,
     resume: bool = False,
 ) -> PhotoSyncOptions:
     """Build one canonical sync options object for sync-style commands."""
@@ -223,6 +224,7 @@ def _build_photo_sync_options(
         live_photo_size=live_photo_size,
         folder_structure=folder_structure,
         recent=recent,
+        latest=latest,
         until_found=until_found,
         skip_videos=skip_videos,
         skip_live_photos=skip_live_photos,
@@ -960,6 +962,12 @@ def photos_sync(
         min=1,
         help="Only sync photos added within the last N days.",
     ),
+    latest: int | None = typer.Option(
+        None,
+        "--latest",
+        min=1,
+        help="Sync at most N most recently added matching assets.",
+    ),
     until_found: int | None = typer.Option(
         None,
         "--until-found",
@@ -1074,6 +1082,7 @@ def photos_sync(
         live_photo_size=live_photo_size,
         folder_structure=folder_structure,
         recent=recent,
+        latest=latest,
         until_found=until_found,
         skip_videos=skip_videos,
         skip_live_photos=skip_live_photos,
@@ -1180,6 +1189,12 @@ def photos_watch(  # noqa: S3776
         "--recent",
         min=1,
         help="Only sync photos added within the last N days.",
+    ),
+    latest: int | None = typer.Option(
+        None,
+        "--latest",
+        min=1,
+        help="Sync at most N most recently added matching assets.",
     ),
     until_found: int | None = typer.Option(
         None,
@@ -1308,6 +1323,7 @@ def photos_watch(  # noqa: S3776
         live_photo_size=live_photo_size,
         folder_structure=folder_structure,
         recent=recent,
+        latest=latest,
         until_found=until_found,
         skip_videos=skip_videos,
         skip_live_photos=skip_live_photos,

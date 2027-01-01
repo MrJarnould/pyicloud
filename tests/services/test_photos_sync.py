@@ -32,6 +32,7 @@ from pyicloud.services.photos import (
 )
 from pyicloud.services.photos import materialize as materialize_module
 from pyicloud.services.photos import sync as sync_module
+from pyicloud.services.photos.constants import DirectionEnum, ListTypeEnum
 from pyicloud.services.photos.state import (
     MemoryPhotoSyncState,
     SQLitePhotoSyncState,
@@ -2727,3 +2728,246 @@ def test_metadata_export_uses_mapped_original_name() -> None:
             )
             verify.assert_not_called()
         assert not asset.downloaded_versions
+
+
+def test_latest_counts_filtered_assets_without_reading_past_limit() -> None:
+    """A complete Live Photo counts once and later assets are not fetched."""
+    with _review_temp() as folder:
+        movie = DummyAsset("movie", "movie.mov", item_type="movie")
+        screen = DummyAsset("screen", "screen.jpg")
+        live = _live_sync_asset()
+        ignored = DummyAsset("ignored", "ignored.png")
+        still = DummyAsset("still", "still.jpg")
+        older = DummyAsset("older", "older.jpg")
+        visited: list[str] = []
+        count_checks: list[bool] = []
+
+        class CountingAlbum(DummyAlbum):
+            """Expose the exact consumption of the ranked feed."""
+
+            @property
+            def photos(self) -> Iterator[DummyAsset]:
+                for asset in super().photos:
+                    visited.append(asset.id)
+                    yield asset
+
+            def __len__(self) -> int:
+                count_checks.append(True)
+                return len(self._assets)
+
+        album = CountingAlbum(
+            "All Photos", [movie, screen, live, ignored, still, older]
+        )
+        service = DummyService(album, cursor="cursor")
+        with patch.object(screen, "is_screenshot", True, create=True):
+            result = run_photo_sync(
+                service,
+                PhotoSyncOptions(
+                    folder,
+                    latest=2,
+                    skip_screenshots=True,
+                    include_filename=("*.jpg",),
+                    dry_run=True,
+                ),
+            )
+        assert not count_checks
+        assert visited == ["movie", "screen", "live", "ignored", "still"]
+        assert [item.asset_id for item in result.items] == ["live", "live", "still"]
+        assert result.listed_count == 3
+        assert not any(asset.downloaded_versions for asset in [live, still, older])
+
+
+def test_latest_named_albums_rank_unique_assets_by_added_date() -> None:
+    """Rank the whole union, not the first album or the capture date."""
+    with _review_temp() as folder:
+        base = datetime(2026, 1, 1, tzinfo=timezone.utc)
+        oldest = DummyAsset("old", "old.jpg", added_date=base)
+        tie_a = DummyAsset("a", "a.jpg", added_date=base + timedelta(days=1))
+        tie_b = DummyAsset("b", "b.jpg", added_date=base + timedelta(days=1))
+        newest = DummyAsset(
+            "new",
+            "new.jpg",
+            asset_date=base - timedelta(days=100),
+            added_date=base + timedelta(days=2),
+        )
+        first = DummyAlbum("First", [oldest, tie_a, newest])
+        second = DummyAlbum("Second", [tie_b, newest, oldest])
+        service = DummyService(first, cursor="cursor")
+        service.libraries["root"].albums.append(second)
+        result = run_photo_sync(
+            service,
+            PhotoSyncOptions(
+                folder, albums=("Second", "First"), latest=2, dry_run=True
+            ),
+        )
+        assert [item.asset_id for item in result.items] == ["new", "b"]
+
+
+def test_latest_unordered_feed_does_not_guess_addition_dates() -> None:
+    """An unavailable recorded addition timestamp cannot be ranked."""
+    with _review_temp() as folder:
+        unknown = DummyAsset("unknown", "unknown.jpg", added_days_ago=100)
+        unknown.added_date = None
+        older = DummyAsset("older", "older.jpg", added_days_ago=10)
+        newer = DummyAsset("newer", "newer.jpg", added_days_ago=1)
+        with patch.object(DummyLibrary, "recently_added", None):
+            result = _sync_case(folder, [older, unknown, newer], latest=1, recent=5)
+        assert [(item.asset_id, item.reason) for item in result.items] == [
+            ("unknown", "unknown-added-date"),
+            ("newer", None),
+        ]
+        assert newer.downloaded_versions == ["original"]
+        assert not unknown.downloaded_versions and not older.downloaded_versions
+        with SQLitePhotoSyncState(Path(result.state_path)) as state:
+            assert state.get_sync_cursor() is None
+
+
+def test_latest_applies_date_and_media_filters_first() -> None:
+    """Combine the rolling days bound and capture window with the count."""
+    with _review_temp() as folder:
+        now = datetime.now(timezone.utc)
+        movie = DummyAsset("movie", "movie.mov", item_type="movie")
+        live = _live_sync_asset()
+        missing = DummyAsset("missing", "missing.jpg")
+        missing.asset_date = None
+        stale = DummyAsset(
+            "stale", "stale.jpg", asset_date=now, added_date=now - timedelta(days=40)
+        )
+        narrow = DummyAsset(
+            "narrow", "narrow.jpg", asset_date=now - timedelta(days=40), added_date=now
+        )
+        accepted = DummyAsset("accepted", "accepted.jpg")
+        result = _sync_case(
+            folder,
+            [movie, live, missing, stale, narrow, accepted],
+            latest=1,
+            recent=10,
+            since=now - timedelta(days=2),
+            skip_videos=True,
+            skip_live_photos=True,
+        )
+        assert [item.asset_id for item in result.items] == ["missing", "accepted"]
+        assert result.items[0].reason == "unknown-capture-date"
+        assert result.downloaded_count == 1
+        assert accepted.downloaded_versions == ["original"]
+
+
+def test_latest_missing_resource_does_not_backfill() -> None:
+    """Selecting an asset is independent of whether it can be downloaded."""
+    with _review_temp() as folder:
+        missing = DummyAsset("missing", "missing.jpg", resources={})
+        older = DummyAsset("older", "older.jpg")
+        result = _sync_case(folder, [missing, older], latest=1)
+        assert [item.asset_id for item in result.items] == ["missing"]
+        assert result.items[0].reason == "missing-resource-metadata"
+        assert not older.downloaded_versions
+
+
+def test_latest_reselects_window_without_advancing_inventory_cursor() -> None:
+    """A rolling top N revisits the feed and never removes older local exports."""
+    with _review_temp() as folder:
+        first = DummyAsset("first", "first.jpg")
+        second = DummyAsset("second", "second.jpg")
+        options = PhotoSyncOptions(folder, latest=1)
+        assert (
+            len({
+                options.target_key(),
+                PhotoSyncOptions(folder, latest=2).target_key(),
+                PhotoSyncOptions(folder).target_key(),
+            })
+            == 3
+        )
+        result = _sync_case(folder, [first], latest=1)
+        assert result.downloaded_count == 1
+        result = _sync_case(folder, [second, first], latest=1)
+        assert not result.short_circuited and result.downloaded_count == 1
+        assert (folder / "first.jpg").is_file() and (folder / "second.jpg").is_file()
+        with SQLitePhotoSyncState(Path(result.state_path)) as state:
+            assert state.get_sync_cursor() is None
+            assert state.resource_count() == 2
+
+
+def test_latest_exhausted_short_feed_reports_incomplete() -> None:
+    """A real inventory count mismatch is distinct from an intentional cutoff."""
+    with _review_temp() as folder:
+
+        class ShortAlbum(DummyAlbum):
+            """Advertise more records than the feed yields."""
+
+            def __len__(self) -> int:
+                return 3
+
+        album = ShortAlbum("All Photos", [DummyAsset("one", "one.jpg")])
+        result = run_photo_sync(
+            DummyService(album, cursor="cursor"), PhotoSyncOptions(folder, latest=2)
+        )
+        assert result.downloaded_count == 1
+        assert result.items[-1].reason == "incomplete-album-scan"
+        with SQLitePhotoSyncState(Path(result.state_path)) as state:
+            assert state.get_sync_cursor() is None
+
+
+def test_latest_xmp_only_counts_assets() -> None:
+    """Metadata-only export uses the same rank limit without fetching media."""
+    with _review_temp() as folder:
+        assets = [DummyAsset("one", "one.jpg"), DummyAsset("two", "two.jpg")]
+        result = _sync_case(folder, assets, latest=1, xmp_only=True)
+        assert result.as_dict()["exported_count"] == 1
+        assert (folder / "one.jpg.xmp").is_file()
+        assert not (folder / "two.jpg.xmp").exists()
+        assert not any(asset.downloaded_versions for asset in assets)
+
+
+@pytest.mark.parametrize(
+    "settings",
+    [
+        {"latest": 0},
+        {"latest": -1},
+        {"latest": True},
+        {"latest": 2.5},
+        {"latest": 1, "until_found": 1},
+        {"latest": 1, "auto_delete": True},
+        {"latest": 1, "keep_icloud_recent_days": 0},
+    ],
+)
+def test_latest_invalid_options_rejected_before_io(settings: dict[str, Any]) -> None:
+    """The count must be positive and cannot authorize destructive cleanup."""
+    with _review_temp() as folder:
+        destination = folder / "not-created"
+        with pytest.raises(PhotosServiceException):
+            run_photo_sync(None, PhotoSyncOptions(destination, **settings))
+        assert not destination.exists()
+
+
+def test_latest_ranked_paging_stops_after_needed_pages(mock_photo_album: Any) -> None:
+    """Use actual ADDED index paging without requesting another trailing window."""
+    assets = [DummyAsset(str(i), f"{i}.jpg") for i in range(6)]
+    mock_photo_album._page_size = 2
+    mock_photo_album._list_type = ListTypeEnum.ADDED
+    mock_photo_album._direction = DirectionEnum.DESCENDING
+    service = DummyService(mock_photo_album, cursor="cursor")
+    with (
+        _review_temp() as folder,
+        patch.object(mock_photo_album, "_get_len") as count,
+        patch.object(
+            mock_photo_album,
+            "_get_photos_at",
+            side_effect=[assets[1::-1], assets[3:1:-1], assets[5:3:-1]],
+        ) as pages,
+    ):
+        result = run_photo_sync(
+            service, PhotoSyncOptions(folder, latest=3, dry_run=True)
+        )
+        assert [item.asset_id for item in result.items] == ["0", "1", "2"]
+        assert [call.args[0] for call in pages.call_args_list] == [1, 3]
+        count.assert_not_called()
+
+
+def test_latest_accepts_large_count_and_uses_server_rank_without_timestamp() -> None:
+    """An addition rank is sufficient without a timestamp or a days filter."""
+    with _review_temp() as folder:
+        asset = DummyAsset("one", "one.jpg")
+        asset.added_date = None
+        result = _sync_case(folder, [asset], latest=10**30, dry_run=True)
+        assert [item.asset_id for item in result.items] == ["one"]
+        assert result.listed_count == 1

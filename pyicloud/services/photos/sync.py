@@ -10,6 +10,7 @@ import errno
 from fnmatch import fnmatchcase
 from functools import partial
 import hashlib
+from heapq import nlargest
 import json
 import logging
 import os
@@ -84,6 +85,7 @@ class PhotoSyncOptions:
     screenshot_directory: str = ""
     live_photo_directory: str = ""
     xmp_only: bool = False
+    latest: int | None = None
 
     def selection_payload(self) -> dict[str, Any]:
         """Keep legacy target keys unchanged when selection is disabled."""
@@ -102,6 +104,7 @@ class PhotoSyncOptions:
             "screenshot_directory": self.screenshot_directory,
             "live_photo_directory": self.live_photo_directory,
             "xmp_only": self.xmp_only,
+            "latest": self.latest,
         }
         return {key: value for key, value in values.items() if value}
 
@@ -236,7 +239,21 @@ def watch_photo_sync(
         sleep_fn(interval_seconds)
 
 
+def _validate_latest(options: PhotoSyncOptions) -> None:
+    if options.latest is None:
+        return
+    if (
+        not isinstance(options.latest, int)
+        or isinstance(options.latest, bool)
+        or options.latest < 1
+    ):
+        raise PhotosServiceException("--latest must be a positive asset count.")
+    if options.until_found is not None:
+        raise PhotosServiceException("--latest conflicts with --until-found.")
+
+
 def _validate_selection(options: PhotoSyncOptions) -> None:
+    _validate_latest(options)
     if options.videos_only and options.skip_videos:
         raise PhotosServiceException("--videos-only conflicts with --skip-videos.")
     if options.selection_payload() and (
@@ -408,36 +425,28 @@ def run_photo_sync(  # noqa: S3776
         if options.keep_icloud_recent_days is not None:
             assets = iter(list(assets))
         lower, upper = _date_bound_utc(options.since), _date_bound_utc(options.until)
+        if options.latest is not None:
+            selected, latest_complete = _select_latest_assets(
+                assets,
+                options,
+                result,
+                ordered=_uses_added_feed(selected_library, options),
+                lower=lower,
+                upper=upper,
+                cutoff=cutoff,
+            )
+            assets = iter(selected)
+            sync_complete = sync_complete and latest_complete
         for asset in assets:
             present_assets.add(asset.id)
-            if not _matches_asset(asset, options):
+            reason = _asset_selection_reason(asset, options, lower, upper, cutoff)
+            if reason == "excluded":
                 continue
-            if lower or upper:
-                captured = _asset_datetime(asset, "asset_date")
-                if captured is None:
-                    _record_skip(
-                        result,
-                        asset.id,
-                        "asset",
-                        asset.filename,
-                        "unknown-capture-date",
-                    )
-                    sync_complete = False
-                    consecutive_seen = 0
-                    continue
-                if (lower and captured < lower) or (upper and captured >= upper):
-                    continue
-            added_at = _asset_datetime(asset, "added_date", "asset_date")
-            if cutoff is not None:
-                if added_at is None:
-                    consecutive_seen = 0
-                    _record_skip(
-                        result, asset.id, "asset", asset.filename, "unknown-added-date"
-                    )
-                    sync_complete = False
-                    continue
-                if added_at < cutoff:
-                    continue
+            if reason is not None:
+                _record_skip(result, asset.id, "asset", asset.filename, reason)
+                sync_complete = False
+                consecutive_seen = 0
+                continue
             if options.xmp_only:
                 _export_sidecar(asset, options, result, reserved_paths)
                 continue
@@ -812,6 +821,7 @@ def run_photo_sync(  # noqa: S3776
             sync_complete
             and not preview
             and options.until_found is None
+            and options.latest is None
             and not options.xmp_only
         ):
             state.set_sync_cursor(current_cursor)
@@ -926,9 +936,7 @@ def _iter_sync_assets(  # noqa: S3776
                 yield asset
         return
 
-    if getattr(library, "recently_added", None) is not None and (
-        options.recent is not None or options.until_found is not None
-    ):
+    if _uses_added_feed(library, options):
         source = library.recently_added()
     elif getattr(library, "all", None) is not None:
         source = library.all
@@ -941,6 +949,113 @@ def _iter_sync_assets(  # noqa: S3776
             continue
         seen.add(asset.id)
         yield asset
+
+
+def _uses_added_feed(library: Any, options: PhotoSyncOptions) -> bool:
+    return (
+        not options.normalized_albums()
+        and callable(getattr(library, "recently_added", None))
+        and (
+            options.recent is not None
+            or options.until_found is not None
+            or options.latest is not None
+        )
+    )
+
+
+def _asset_selection_reason(
+    asset: Any,
+    options: PhotoSyncOptions,
+    lower: datetime | None,
+    upper: datetime | None,
+    cutoff: datetime | None,
+) -> str | None:
+    if not _matches_asset(asset, options):
+        return "excluded"
+    if lower or upper:
+        captured = _asset_datetime(asset, "asset_date")
+        if captured is None:
+            return "unknown-capture-date"
+        if (lower and captured < lower) or (upper and captured >= upper):
+            return "excluded"
+    if cutoff is not None:
+        added_at = _asset_datetime(asset, "added_date", "asset_date")
+        if added_at is None:
+            return "unknown-added-date"
+        if added_at < cutoff:
+            return "excluded"
+    return None
+
+
+def _eligible_latest_assets(
+    assets: Iterable[Any],
+    options: PhotoSyncOptions,
+    result: PhotoSyncResult,
+    lower: datetime | None,
+    upper: datetime | None,
+    cutoff: datetime | None,
+) -> Iterator[Any]:
+    for asset in assets:
+        if _intentionally_excluded(asset, options):
+            continue
+        reason = _asset_selection_reason(asset, options, lower, upper, cutoff)
+        if reason == "excluded":
+            continue
+        if reason is not None:
+            _record_skip(result, asset.id, "asset", asset.filename, reason)
+            continue
+        yield asset
+
+
+def _rank_latest_assets(
+    assets: Iterable[Any], result: PhotoSyncResult, cutoff: datetime | None
+) -> Iterator[tuple[datetime, str, Any]]:
+    for asset in assets:
+        added = _asset_datetime(asset, "added_date")
+        if added is None:
+            _record_skip(
+                result, asset.id, "asset", asset.filename, "unknown-added-date"
+            )
+            continue
+        if cutoff is not None and added < cutoff:
+            continue
+        yield added, asset.id, asset
+
+
+def _select_latest_assets(
+    assets: Iterable[Any],
+    options: PhotoSyncOptions,
+    result: PhotoSyncResult,
+    *,
+    ordered: bool,
+    lower: datetime | None,
+    upper: datetime | None,
+    cutoff: datetime | None,
+) -> tuple[list[Any], bool]:
+    """Limit eligible unique assets, not individual downloaded resources."""
+    limit = options.latest
+    assert limit is not None
+    skipped_before = result.skipped_count
+    eligible = _eligible_latest_assets(
+        assets, options, result, lower, upper, cutoff if ordered else None
+    )
+    if ordered:
+        # The ADDED index already provides newest-first rank. Do not fetch
+        # another asset or page once the requested count is reached.
+        selected = [asset for _, asset in zip(range(limit), eligible, strict=False)]
+    else:
+        # User albums can have arbitrary order; rank their deduplicated union.
+        # Keep only the best N candidates and resolve equal timestamps by ID.
+        selected = [
+            entry[2]
+            for entry in nlargest(
+                limit,
+                _rank_latest_assets(eligible, result, cutoff),
+                key=lambda entry: (entry[0], entry[1]),
+            )
+        ]
+    # Only unknown dates produce reported skips during preselection.
+    return selected, result.skipped_count == skipped_before
 
 
 def _matches_asset(asset: Any, options: PhotoSyncOptions) -> bool:

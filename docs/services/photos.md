@@ -103,7 +103,7 @@ for photo in favorites.photos_between(date(2025, 6, 1), date(2025, 9, 1)):
     print(photo.asset_date, photo.filename)
 ```
 
-`sync` and `watch` support downloader-style options such as `--recent`,
+`sync` and `watch` support downloader-style options such as `--recent`, `--latest`,
 `--until-found`, repeatable `--album`, `--folder-structure`, `--size`,
 `--live-photo-size`, `--skip-videos`, `--skip-live-photos`, `--align-raw`,
 `--xmp-sidecar`, `--set-exif-datetime`, `--only-print-filenames`, `--dry-run`,
@@ -135,6 +135,27 @@ or `--videos-only` for standalone movies. Unknown subtypes count as ordinary
 assets. Capture bounds work as in `photos list`. Bare dates include the whole
 local day. An explicit end time is exclusive. Missing capture dates are skipped
 when filtering by date. The separate `--recent` limit uses time added.
+
+Use `--latest N` to select at most N unique matching assets by time added,
+rather than by capture time. Combine it with filename, media and date filters,
+including `--recent`. A Live Photo counts once even when both files are
+requested. Missing or failed resources do not cause older assets to replace
+the selected asset.
+
+```bash
+icloud photos sync --directory ./archive --latest 100 --skip-screenshots
+icloud photos watch --directory ./archive --latest 100 --interval 300
+```
+
+Without named albums, the service uses the newest-first addition index and
+stops when the count is reached. With named albums (or without that index),
+it scans the deduplicated selection and ranks recorded addition dates, breaking
+ties by asset ID. Unknown addition dates in that scan are reported as skipped;
+the result is incomplete rather than guessing from capture dates.
+This bounded export uses its own state and never advances a full sync cursor.
+It cannot be combined with `--until-found`, automatic local cleanup or remote
+retention. Watch reselects the window on every run without deleting older
+exports.
 
 Routes are relative subdirectories under one destination, before the folder
 template. Only the motion component goes into the Live Photo directory.
@@ -259,7 +280,8 @@ If you currently use `icloudpd`, the equivalent workflow in `pyicloud` is:
 Three options need special attention when migrating.
 
 - `icloudpd --recent N` selects the latest N assets. PyiCloud's `--recent N`
-  selects assets added within the past N **days**.
+  selects assets added within the past N **days**. Use PyiCloud's `--latest N`
+  for the count-based equivalent.
 - `--until-found N` counts consecutive assets with all requested media already
   current. A Live Photo counts once. Repairing either component resets the
   count. Use a full scan to find gaps beyond the stopping point.

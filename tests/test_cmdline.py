@@ -7664,3 +7664,50 @@ def test_photos_selection_cli(command: str) -> None:
     run = payload[0] if command == "watch" else payload
     assert run["listed_count"] == 1
     assert run["exported_count"] == 0
+
+
+@pytest.mark.parametrize("command", ["sync", "watch"])
+def test_photos_latest_cli(command: str) -> None:
+    """Both CLI paths pass the asset count to the SDK."""
+    extra = ["--iterations", "1"] if command == "watch" else []
+    result = _invoke(
+        FakeAPI(),
+        "photos",
+        command,
+        "--directory",
+        str(TEST_ROOT / "photos-latest"),
+        "--dry-run",
+        "--latest",
+        "1",
+        *extra,
+        output_format="json",
+    )
+    assert result.exit_code == 0
+    payload = json.loads(result.stdout)
+    run = payload[0] if command == "watch" else payload
+    assert len({item["asset_id"] for item in run["items"]}) == 1
+
+
+@pytest.mark.parametrize("command", ["sync", "watch"])
+@pytest.mark.parametrize(
+    "flags",
+    [
+        ["--latest", "0"],
+        ["--latest", "1", "--until-found", "1"],
+        ["--latest", "1", "--auto-delete"],
+        ["--latest", "1", "--keep-icloud-recent-days", "0"],
+    ],
+)
+def test_photos_invalid_latest_cli(command: str, flags: list[str]) -> None:
+    """Reject invalid or destructive combinations without connecting to iCloud."""
+    with patch("pyicloud.cli.commands.photos._resolve_photos_service") as resolve:
+        result = _invoke(
+            FakeAPI(),
+            "photos",
+            command,
+            "--directory",
+            str(TEST_ROOT / "photos-latest-invalid"),
+            *flags,
+        )
+    assert result.exit_code != 0
+    resolve.assert_not_called()
