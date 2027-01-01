@@ -124,6 +124,13 @@ Album selectors accept a unique name, a unique full path (such as
 a name is shared by two albums or overlaps a smart album's ID. Folders
 cannot be selected as media albums.
 
+Explicit album refreshes replace the cached inventory with server-observed
+records. A newly created album is immediately available through the returned
+SDK object and cached album list, but a named upload or sync requires it to
+appear in a fresh server listing. If discovery is incomplete or contradictory
+(for example, a repeated pagination cursor or cyclic folder hierarchy),
+selection fails before downloading. Retry once the server listing is stable.
+
 Sync validates every requested album before downloading any media.
 Aliases for the same album are deduplicated. Sync state uses the resolved
 album IDs and library zone rather than the supplied names, so renaming

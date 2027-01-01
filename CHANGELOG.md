@@ -35,6 +35,8 @@ Releases from `2.0.0b6` up to `2.7.0` follow [Semantic Versioning](https://semve
 
 ### Fixed
 
+- Refresh Photos albums from server-observed records and reject repeated pagination cursors, conflicting album records and cyclic folder hierarchies.
+
 - Continue independent Photos transfers after recoverable errors and defer retention until the inventory is verified. Stop watch after an unconfirmed remote deletion.
 
 - Bind Shared Library recovery to the original CloudKit database and zone owner.

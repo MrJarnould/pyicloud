@@ -1598,15 +1598,10 @@ def test_base_photo_album_repr(mock_photo_album: BasePhotoAlbum) -> None:
 
 def test_photos_service_initialization(mock_photos_service: MagicMock) -> None:
     """Tests initialization of PhotosService with lazy root library."""
-    mock_photos_service.session.post.return_value.json.return_value = {
-        "records": [
-            {
-                "fields": {
-                    "state": {"value": "FINISHED"},
-                },
-            }
-        ]
-    }
+    mock_photos_service.session.post.return_value.json.side_effect = [
+        {"records": [{"fields": {"state": {"value": "FINISHED"}}}]},
+        {"records": []},
+    ]
     photos_service = PhotosService(
         service_root="https://example.com",
         session=mock_photos_service.session,
@@ -2351,15 +2346,10 @@ def test_library_photo_lookup_misses_without_paging(records: str) -> None:
 
 def test_photos_service_albums(mock_photos_service: MagicMock) -> None:
     """Tests the albums property."""
-    mock_photos_service.session.post.return_value.json.return_value = {
-        "records": [
-            {
-                "fields": {
-                    "state": {"value": "FINISHED"},
-                },
-            }
-        ]
-    }
+    mock_photos_service.session.post.return_value.json.side_effect = [
+        {"records": [{"fields": {"state": {"value": "FINISHED"}}}]},
+        {"records": []},
+    ]
     photos_service = PhotosService(
         service_root="https://example.com",
         session=mock_photos_service.session,
@@ -2429,15 +2419,10 @@ def test_legacy_photos_service_root_library_initializes_on_demand() -> None:
     """Root access should still build and return the primary library lazily."""
 
     session = MagicMock()
-    session.post.return_value.json.return_value = {
-        "records": [
-            {
-                "fields": {
-                    "state": {"value": "FINISHED"},
-                },
-            }
-        ]
-    }
+    session.post.return_value.json.side_effect = [
+        {"records": [{"fields": {"state": {"value": "FINISHED"}}}]},
+        {"records": []},
+    ]
     service = PhotosService(
         service_root="https://example.com",
         session=session,

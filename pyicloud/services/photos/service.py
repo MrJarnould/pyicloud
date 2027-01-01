@@ -107,6 +107,67 @@ SHARED_ALBUM_COPY_TIMEOUT = 120.0
 SHARED_ALBUM_COPY_INTERVAL = 1.0
 
 
+_AlbumInventoryRecord = CKRecord | CKTombstoneRecord | dict[str, Any]
+
+
+def _validate_album_record_id(name: str, seen: set[str]) -> None:
+    """Reject duplicate identities within one paginated query."""
+    if not name or name in seen:
+        raise PhotosApiError("Repeated or missing album record identity")
+    seen.add(name)
+
+
+def _live_album_record(
+    record: _AlbumInventoryRecord,
+) -> CKRecord | dict[str, Any] | None:
+    """Distinguish tombstones from live records, including raw responses."""
+    if isinstance(record, CKTombstoneRecord):
+        return None
+    if isinstance(record, CKRecord):
+        return None if record.deleted is True else record
+    return None if record.get("deleted") is True else record
+
+
+def _remember_folder_parent(
+    record: CKRecord | dict[str, Any],
+    name: str,
+    parent: str | None,
+    parents: dict[str, str],
+) -> None:
+    """Check that the folder's declared and queried parents agree."""
+    folder_parent = record_field_value(record, "parentId") or parent
+    if folder_parent is not None and (
+        not isinstance(folder_parent, str)
+        or (parent is not None and folder_parent != parent)
+        or parents.setdefault(name, folder_parent) != folder_parent
+    ):
+        raise PhotosApiError("Conflicting Photos album folder parents")
+
+
+def _album_continuation(value: Any, seen: set[str]) -> str | None:
+    """Reject malformed or repeated pagination markers."""
+    if value is None or value == "":
+        return None
+    if not isinstance(value, str) or value in seen:
+        raise PhotosApiError("Invalid or repeated album inventory cursor")
+    seen.add(value)
+    return value
+
+
+def _validate_folder_links(parents: dict[str, str]) -> None:
+    """Verify folder ancestry without recursing through the hierarchy."""
+    checked: set[str] = set()
+    for folder in parents:
+        chain: set[str] = set()
+        current = folder
+        while current in parents and current not in checked:
+            if current in chain:
+                raise PhotosApiError("Cyclic Photos album folder hierarchy")
+            chain.add(current)
+            current = parents[current]
+        checked.update(chain)
+
+
 def _new_album_position() -> int:
     """Return a fresh positive position for newly created album records."""
 
@@ -523,9 +584,16 @@ class BasePhotoLibrary(ABC):
         return self._albums
 
     def refresh_albums(self) -> AlbumContainer:
-        """Re-fetch albums from the server and return the refreshed container."""
-        self._albums = self._merge_pending_albums(self._get_albums())
-        return self._albums
+        """Replace the cache with server-observed albums only.
+
+        A create acknowledgement can make an album visible immediately in the
+        cached view, but it does not prove that the record still exists.
+        Leave the old cache untouched if the server inventory fails.
+        """
+        albums = self._get_albums()
+        self._pending_albums.clear()
+        self._albums = albums
+        return albums
 
     def _cache_created_album(self, album: PhotoAlbum) -> None:
         self._pending_albums[album.id] = album
@@ -540,9 +608,11 @@ class BasePhotoLibrary(ABC):
             self._albums.remove(album_id)
 
     def _merge_pending_albums(self, albums: AlbumContainer) -> AlbumContainer:
-        for album in self._pending_albums.values():
-            if albums.get(album.id) is None:
+        for album_id, album in list(self._pending_albums.items()):
+            if albums.get(album_id) is None:
                 albums.append(album)
+            else:
+                del self._pending_albums[album_id]
         return albums
 
     @abstractmethod
@@ -724,27 +794,81 @@ class PhotoLibrary(BasePhotoLibrary):
         ),
     }
 
-    def _fetch_album_records(self, parent_id: str | None = None) -> list[CKRecord]:
+    def _fetch_album_records(
+        self, parent_id: str | None = None
+    ) -> list[CKRecord | dict[str, Any]]:
+        """Read a complete catalog, querying each folder at most once."""
         client = self._client
-        if client is None or not _can_use_typed_cloudkit(self.service.session):
-            return self._fetch_album_records_rest(parent_id)
-        return self._fetch_album_records_typed(client, parent_id)
+        if client is not None and not _can_use_typed_cloudkit(self.service.session):
+            client = None
+        records: dict[str, _AlbumInventoryRecord] = {}
+        pending = [parent_id]
+        scheduled = {parent_id}
+        folder_parents: dict[str, str] = {}
+        token = self._current_sync_token
+        while pending:
+            parent = pending.pop()
+            batch: list[_AlbumInventoryRecord]
+            if client is None:
+                batch = list(self._fetch_album_records_rest(parent))
+            else:
+                typed_batch, page_token = self._fetch_album_records_typed(
+                    client, parent
+                )
+                batch = list(typed_batch)
+                token = page_token or token
+            folders = self._merge_album_batch(batch, parent, records, folder_parents)
+            for folder in reversed(folders):
+                if folder not in scheduled:
+                    scheduled.add(folder)
+                    pending.append(folder)
+        _validate_folder_links(folder_parents)
+        self._current_sync_token = token
+        return [
+            live
+            for record in records.values()
+            if (live := _live_album_record(record)) is not None
+        ]
 
-    def _fetch_album_records_rest(self, parent_id: str | None) -> list[Any]:
+    @staticmethod
+    def _merge_album_batch(
+        batch: Iterable[_AlbumInventoryRecord],
+        parent: str | None,
+        records: dict[str, _AlbumInventoryRecord],
+        folder_parents: dict[str, str],
+    ) -> list[str]:
+        """Accept identical overlap across queries, rejecting conflicting inventory."""
+        folders: list[str] = []
+        for record in batch:
+            name = (
+                record.recordName
+                if isinstance(record, CKTombstoneRecord)
+                else record_name(record)
+            )
+            old = records.get(name)
+            if old is not None and old != record:
+                raise PhotosApiError("Conflicting Photos album records")
+            records[name] = record
+            live = _live_album_record(record)
+            if (
+                live is None
+                or record_field_value(live, "albumType") != AlbumTypeEnum.FOLDER.value
+                or record_field_value(live, "isDeleted")
+            ):
+                continue
+            _remember_folder_parent(live, name, parent, folder_parents)
+            folders.append(name)
+        return folders
+
+    def _fetch_album_records_rest(self, parent_id: str | None) -> list[dict[str, Any]]:
         query = album_query(parent_id)
-        payload = _query_request_payload(query=query, zone_id=self.zone_id)
-        request = self.service.session.post(
-            url=self.url,
-            json=payload,
-            headers={CONTENT_TYPE: CONTENT_TYPE_TEXT},
-        )
-        response = request.json()
-        raw_records: list[Any] = response.get("records", [])
-        while "continuationMarker" in response:
+        continuation: str | None = None
+        seen: set[str] = set()
+        names: set[str] = set()
+        records: list[dict[str, Any]] = []
+        while True:
             payload = _query_request_payload(
-                query=query,
-                zone_id=self.zone_id,
-                continuation=response["continuationMarker"],
+                query=query, zone_id=self.zone_id, continuation=continuation
             )
             request = self.service.session.post(
                 url=self.url,
@@ -752,40 +876,48 @@ class PhotoLibrary(BasePhotoLibrary):
                 headers={CONTENT_TYPE: CONTENT_TYPE_TEXT},
             )
             response = request.json()
-            raw_records.extend(response.get("records", []))
-        raw_nested_records = []
-        for record in raw_records:
-            album_type = record.get("fields", {}).get("albumType", {}).get("value")
-            if album_type == AlbumTypeEnum.FOLDER.value:
-                raw_nested_records.extend(
-                    self._fetch_album_records(record.get("recordName"))
-                )
-        return raw_records + raw_nested_records
+            if (
+                not isinstance(response, dict)
+                or "serverErrorCode" in response
+                or not isinstance(response.get("records"), list)
+            ):
+                raise PhotosApiError("Invalid Photos album inventory response")
+            for record in response["records"]:
+                if (
+                    not isinstance(record, dict)
+                    or "serverErrorCode" in record
+                    or not isinstance(record.get("recordName"), str)
+                ):
+                    raise PhotosApiError("Invalid Photos album inventory record")
+                _validate_album_record_id(record["recordName"], names)
+                records.append(record)
+            continuation = _album_continuation(response.get("continuationMarker"), seen)
+            if continuation is None:
+                return records
 
     def _fetch_album_records_typed(
         self, client: PhotosCloudKitClient, parent_id: str | None
-    ) -> list[CKRecord]:
-        records: list[CKRecord] = []
+    ) -> tuple[list[CKRecord | CKTombstoneRecord], str | None]:
+        records: list[CKRecord | CKTombstoneRecord] = []
         continuation: str | None = None
+        seen: set[str] = set()
+        names: set[str] = set()
+        token: str | None = None
         while True:
             response = client.query(
                 query=album_query(parent_id),
                 zone_id=CKZoneIDReq(**self.zone_id),
                 continuation=continuation,
             )
-            self._current_sync_token = response.syncToken or self._current_sync_token
+            token = response.syncToken or token
             for record in response.records:
-                if isinstance(record, CKRecord):
-                    records.append(record)
-            continuation = response.continuationMarker
-            if not continuation:
-                break
-
-        nested_records: list[CKRecord] = []
-        for record in records:
-            if record.fields.get_value("albumType") == AlbumTypeEnum.FOLDER.value:
-                nested_records.extend(self._fetch_album_records(record.recordName))
-        return records + nested_records
+                if not isinstance(record, (CKRecord, CKTombstoneRecord)):
+                    raise PhotosApiError("Invalid Photos album inventory record")
+                _validate_album_record_id(record.recordName, names)
+                records.append(record)
+            continuation = _album_continuation(response.continuationMarker, seen)
+            if continuation is None:
+                return records, token
 
     def _convert_record_to_album(
         self,
@@ -898,14 +1030,16 @@ class PhotoLibrary(BasePhotoLibrary):
         for record in self._fetch_album_records():
             album = self._convert_record_to_album(record)
             if album is not None:
+                if albums.get(album.id) is not None:
+                    raise PhotosApiError("Album record conflicts with a smart album ID")
                 albums.append(album)
         return albums
 
     def server_albums(self, *, max_records: int | None = None) -> AlbumContainer:
         """Read albums without merging locally pending creation acknowledgements.
 
-        Unlike refresh_albums, this does not update caches or include pending local
-        albums as proof of server visibility. Use fresh observed records to verify
+        Like refresh_albums, this excludes pending local albums. Unlike refresh,
+        it leaves the cached view untouched. Use fresh observed records to verify
         post-write identity; virtual albums still do not carry mutation revisions.
         """
         if max_records is None:
