@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import replace
+import os
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -79,8 +80,6 @@ def test_report_move_inspect_restore() -> None:
     """Preview is read-only and restore never replaces an occupied path."""
     with _review_temp() as folder:
         service, options, library = mirror(folder, live=True)
-        sidecar = folder / "live.jpg.xmp"
-        sidecar.write_bytes(b"edited")
         before = {
             path: path.read_bytes() for path in folder.rglob("*") if path.is_file()
         }
@@ -109,7 +108,6 @@ def test_report_move_inspect_restore() -> None:
             assert restore_photo(folder, item.recovery_id).status == "restored"
             assert target.read_bytes() == before[target]
         assert not inspect_recovery(folder)
-        assert sidecar.read_bytes() == b"edited"
 
 
 def test_missing_is_not_proof() -> None:
@@ -272,3 +270,58 @@ def test_recovery_requires_consecutive_complete_scans() -> None:
             shared_cleanup(service, options, move=True)
         assert (folder / "photo.jpg").is_file()
         assert not inspect_recovery(folder)
+
+
+@pytest.mark.parametrize("change", ["still", "motion", "missing", "sidecar", "linked"])
+def test_recovery_protects_asset_group(change: str) -> None:
+    """A protected member prevents all moves for the same asset."""
+    with _review_temp() as folder:
+        service, options, _ = mirror(folder, live=True)
+        still, motion = folder / "live.jpg", folder / "live.mov"
+        if change == "still":
+            still.write_bytes(b"edited")
+        elif change == "motion":
+            motion.write_bytes(b"edited")
+        elif change == "missing":
+            motion.unlink()
+        elif change == "sidecar":
+            (folder / "live.jpg.xmp").write_bytes(b"edited metadata")
+        else:
+            os.link(motion, folder / "user.mov")
+        for move in (False, True, True):
+            assert [i.status for i in shared_cleanup(service, options, move=move)] == [
+                "protected",
+                "protected",
+            ]
+        assert still.exists()
+        assert motion.exists() == (change != "missing")
+        assert not inspect_recovery(folder)
+        with SQLitePhotoSyncState(options.state_path()) as state:
+            assert state.resource_count() == 2
+
+
+def test_recovery_rolls_back_group_before_commit() -> None:
+    """Restoring the first moved file after failure permits a later retry."""
+    with _review_temp() as folder:
+        service, options, _ = mirror(folder, live=True)
+        assert {i.status for i in shared_cleanup(service, options, move=True)} == {
+            "awaiting-second-scan"
+        }
+        original = os.replace
+
+        def fail_second(source: Path, target: Path) -> None:
+            if source.name == "live.mov":
+                raise OSError("locked")
+            original(source, target)
+
+        with patch.object(os, "replace", side_effect=fail_second):
+            assert {i.status for i in shared_cleanup(service, options, move=True)} == {
+                "move-failed"
+            }
+        assert (folder / "live.jpg").read_bytes() == b"live:original"
+        assert (folder / "live.mov").read_bytes() == b"live:original_video"
+        assert not inspect_recovery(folder)
+        assert {i.status for i in shared_cleanup(service, options, move=True)} == {
+            "moved"
+        }
+        assert len(inspect_recovery(folder)) == 2

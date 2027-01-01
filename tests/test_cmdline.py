@@ -68,6 +68,7 @@ from pyicloud.services.photos import (
     run_photo_sync,
     watch_photo_sync,
 )
+from pyicloud.services.photos.recovery import RecoveryItem
 from pyicloud.services.reminders import RemindersService
 from pyicloud.services.reminders.client import RemindersApiError, RemindersAuthError
 from pyicloud.services.reminders.models import (
@@ -7695,3 +7696,33 @@ def test_photos_shared_cleanup_cli() -> None:
         restored = _runner().invoke(app, [*offline, "--restore", token])
         assert json.loads(restored.stdout)[0]["status"] == "restored"
         assert _runner().invoke(app, [*offline, "--restore", token]).exit_code != 0
+
+
+def test_photos_shared_cleanup_rolled_back_cli() -> None:
+    """Report each rolled-back member and return a nonzero exit status."""
+    with (
+        _review_temp() as folder,
+        patch(
+            "pyicloud.cli.commands.photos.shared_cleanup",
+            return_value=[
+                RecoveryItem("still.jpg", "move-failed"),
+                RecoveryItem("motion.mov", "move-failed"),
+            ],
+        ),
+    ):
+        result = _invoke(
+            FakeAPI(),
+            "photos",
+            "shared-cleanup",
+            "--directory",
+            str(folder),
+            "--library",
+            "shared:SharedSync-TESTZONE",
+            "--move",
+            output_format="json",
+        )
+        assert result.exit_code == 1
+        assert [item["status"] for item in json.loads(result.stdout)] == [
+            "move-failed",
+            "move-failed",
+        ]

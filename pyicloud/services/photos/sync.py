@@ -20,6 +20,7 @@ import time
 from typing import Any, cast
 import unicodedata
 
+from ._cleanup_group import CleanupMember
 from ._dates import _date_bound_utc
 from .constants import (
     legacy_shared_stream_unsupported_message,
@@ -37,9 +38,11 @@ from .models import PhotoResource
 from .state import (
     SYNC_STATE_DIRECTORY,
     PhotoSyncState,
+    SQLitePhotoSyncState,
     SyncedPhotoResource,
     create_photo_sync_state,
     lock_photo_destination,
+    require_no_pending_cleanup,
 )
 
 DEFAULT_FOLDER_STRUCTURE = "none"
@@ -356,6 +359,7 @@ def run_photo_sync(  # noqa: S3776
         state_backend as state,
         registry_backend as registry,
     ):
+        require_no_pending_cleanup(options.directory)
         if not state.bind_owner(owner):
             raise PhotosServiceException("Photo sync state belongs to another account.")
         selected_library = _resolve_library(service, options.library)
@@ -1517,6 +1521,127 @@ def _owned_verified(
         )
     except OSError:
         return False
+
+
+def _cleanup_member(
+    directory: Path, registry: PhotoSyncState, scope: str, entry: SyncedPhotoResource
+) -> tuple[CleanupMember | None, str]:
+    try:
+        path = _safe_target_path(directory, entry.relative_path)
+    except PhotosServiceException:
+        return None, "unsafe-path"
+    claim = registry.get_resource(_path_key(entry.relative_path), "path")
+    claimant = _claimant(scope, entry.asset_id, entry.resource_key)
+    if (
+        entry.archived
+        or entry.edited
+        or claim is None
+        or claim.archived
+        or not claim.file_identity
+        or not _owned_verified(registry, claimant, path, entry)
+    ):
+        return None, "cleanup-group-protected"
+    member = CleanupMember(entry, path, claim.file_identity)
+    if not _verify_cleanup_member(member, path):
+        return None, "cleanup-group-protected"
+    return member, ""
+
+
+def _safe_cleanup_source(directory: Path, member: CleanupMember) -> bool:
+    try:
+        return _safe_target_path(directory, member.entry.relative_path) == member.path
+    except (OSError, PhotosServiceException):
+        return False
+
+
+def _verify_cleanup_member(member: CleanupMember, path: Path) -> bool:
+    """Check media identity and protect sidecars until their ownership is tracked."""
+    sidecars = {
+        member.path.with_name(f"{member.path.name}{suffix}")
+        for suffix in (".xmp", ".XMP")
+    } | {member.path.with_suffix(suffix) for suffix in (".xmp", ".XMP")}
+    sidecars.discard(member.path)
+    try:
+        if any(p.exists() or p.is_symlink() for p in sidecars):
+            return False
+        if path.stat().st_nlink != 1:
+            return False
+        identity = _file_identity(path)
+        # Detaching the name changes ctime, not the underlying inode or bytes.
+        expected = member.identity
+        if path != member.path:
+            identity = identity.rsplit(":", 1)[0]
+            expected = expected.rsplit(":", 1)[0]
+        if identity != expected or not _verified_file(path, member.entry):
+            return False
+        current = _file_identity(path)
+        if path != member.path:
+            current = current.rsplit(":", 1)[0]
+        return current == expected and path.stat().st_nlink == 1
+    except OSError:
+        return False
+
+
+def _cleanup_plan(
+    directory: Path,
+    registry: PhotoSyncState,
+    scope: str,
+    entries: list[SyncedPhotoResource],
+) -> tuple[list[CleanupMember], str]:
+    """Fail the entire asset if any member cannot be safely detached."""
+    members = []
+    for entry in entries:
+        member, reason = _cleanup_member(directory, registry, scope, entry)
+        if member is None:
+            return [], reason
+        members.append(member)
+    return members, ""
+
+
+def _refresh_rolled_back_claims(
+    directory: Path,
+    state: PhotoSyncState,
+    registry: PhotoSyncState,
+    scope: str,
+    members: list[CleanupMember],
+) -> None:
+    """Refresh ctime after a successful rollback of the exact original group."""
+    updated = []
+    try:
+        for member in members:
+            if not _safe_cleanup_source(directory, member):
+                return
+            identity = _file_identity(member.path)
+            if identity.rsplit(":", 1)[0] != member.identity.rsplit(":", 1)[0]:
+                return
+            if not _verify_cleanup_member(
+                replace(member, identity=identity), member.path
+            ):
+                return
+            updated.append(replace(member.entry, file_identity=identity))
+    except OSError:
+        return
+    for entry in updated:
+        state.upsert_resource(entry)
+        _store_claim(
+            registry, _claimant(scope, entry.asset_id, entry.resource_key), entry
+        )
+
+
+def _commit_cleanup_group(
+    state: PhotoSyncState,
+    registry: PhotoSyncState,
+    entries: list[SyncedPhotoResource],
+) -> None:
+    # The receipt remains until both independently durable commits succeed.
+    if not isinstance(state, SQLitePhotoSyncState) or not isinstance(
+        registry, SQLitePhotoSyncState
+    ):
+        raise PhotosServiceException("Cleanup requires persistent Photos state.")
+    state.delete_resources([(entry.asset_id, entry.resource_key) for entry in entries])
+    registry.delete_resources([
+        (_path_key(entry.relative_path), "path") for entry in entries
+    ])
 
 
 def _cleanup_stale(

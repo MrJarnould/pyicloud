@@ -154,9 +154,16 @@ matching complete inventories, a stable library token, a full zone change
 feed and a fresh lookup. Active references, including hidden ones, protect
 the same master. Each eligible file moves into a private directory under
 `.pyicloud-state/recovery` on the same filesystem. Files remain there until
-restored and still consume disk space. Keep this directory private and backed
-up. If a batch stops partway through, inspect the recovery list before retrying.
-Inspect `unverified` entries manually.
+restored explicitly or manually removed after verifying their contents. All
+tracked resources of an asset are checked together: a missing, changed, edited,
+archived, linked or unverified member, or an adjacent XMP sidecar of untracked
+ownership, protects the entire asset. Each move is journalled under
+`.pyicloud-state/cleanup-pending` before detaching any member. A failed
+move restores earlier members without overwriting an existing file and reports
+`move-failed` with a nonzero command exit status. If interrupted, inspect the pending receipt and recovery files before retrying.
+Sync and cleanup refuse to proceed until an uncertain transaction has been
+manually reconciled. The receipt and any retained files must not be deleted to
+bypass this check. Existing recovery IDs remain individually restorable.
 
 Listing and restoring work offline and print JSON. Restore checks the digest,
 requires hard link support and refuses occupied destinations. Restored files

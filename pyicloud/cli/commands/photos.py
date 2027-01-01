@@ -1469,6 +1469,8 @@ def photos_shared_cleanup(
                 [(item.path, item.status, item.recovery_id) for item in items],
             )
         )
+    if any(item.status == "move-failed" for item in items):
+        raise typer.Exit(code=1)
 
 
 @app.command("recovery")

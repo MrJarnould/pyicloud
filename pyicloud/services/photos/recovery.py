@@ -2,35 +2,42 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from contextlib import nullcontext
 from dataclasses import dataclass
+from functools import partial
 import hashlib
 import json
 import os
 from pathlib import Path
 import re
-import secrets
 from typing import Any
 
 from ._cleanup import generation, removal_evidence
+from ._cleanup_group import (
+    asset_groups,
+    move_cleanup_group,
+)
 from .exceptions import PhotosServiceException
 from .state import (
     SYNC_STATE_DIRECTORY,
     SQLitePhotoSyncState,
     SyncedPhotoResource,
     lock_photo_destination,
+    require_no_pending_cleanup,
 )
 from .sync import (
     PhotoSyncOptions,
     _claim_scope,
-    _claimant,
-    _file_identity,
-    _owned_verified,
-    _path_key,
+    _cleanup_plan,
+    _commit_cleanup_group,
+    _refresh_rolled_back_claims,
     _resolve_library,
+    _safe_cleanup_source,
     _safe_target_path,
     _sync_cursor,
     _verified_file,
+    _verify_cleanup_member,
 )
 
 
@@ -78,53 +85,47 @@ def _removed(
     return confirmed, cursor
 
 
-def _stash(
-    root: Path, source: Path, entry: SyncedPhotoResource, identity: str
-) -> RecoveryItem:
-    """Write the receipt before detaching the file into a fresh private directory."""
-    token = secrets.token_hex(16)
-    slot = root / token
-    slot.mkdir(mode=0o700, parents=True)
-    receipt = {"path": entry.relative_path, "digest": entry.local_digest}
-    with (slot / "receipt.json").open("x", encoding="utf-8") as handle:
-        json.dump(receipt, handle)
-        handle.flush()
-        os.fsync(handle.fileno())
-    payload = slot / "media"
-    source.rename(payload)
-    if (
-        not _verified_file(payload, entry)
-        or _file_identity(payload).rsplit(":", 1)[0] != identity.rsplit(":", 1)[0]
-    ):
-        raise PhotosServiceException(
-            f"Unexpected file preserved for manual recovery in {slot}."
-        )
-    return RecoveryItem(entry.relative_path, "moved", token)
-
-
-def _review_entry(
+def _review_group(
     options: PhotoSyncOptions,
+    state: SQLitePhotoSyncState,
     registry: SQLitePhotoSyncState,
     scope: str,
-    entry: SyncedPhotoResource,
+    group: list[SyncedPhotoResource],
+    *,
+    revision: str,
+    previous: str | None,
     move: bool,
-) -> RecoveryItem:
-    name = entry.relative_path
-    source = _safe_target_path(options.directory, name)
-    claim = registry.get_resource(_path_key(name), "path")
-    claimant = _claimant(scope, entry.asset_id, entry.resource_key)
-    if (
-        entry.archived
-        or not claim
-        or claim.archived
-        or not claim.file_identity
-        or not _owned_verified(registry, claimant, source, entry)
-        or source.stat().st_nlink != 1
-    ):
-        return RecoveryItem(name, "protected")
-    if not move:
-        return RecoveryItem(name, "candidate")
-    return _stash(_storage(options.directory), source, entry, claim.file_identity)
+    stable: Callable[[], bool],
+) -> list[RecoveryItem]:
+    if not revision:
+        return [RecoveryItem(entry.relative_path, "unconfirmed") for entry in group]
+    members, _reason = _cleanup_plan(options.directory, registry, scope, group)
+    if not members:
+        return [RecoveryItem(entry.relative_path, "protected") for entry in group]
+    if not move or previous != revision:
+        status = "awaiting-second-scan" if move else "candidate"
+        return [RecoveryItem(entry.relative_path, status) for entry in group]
+    if not stable():
+        raise PhotosServiceException("Shared Library changed before recovery.")
+    moved = move_cleanup_group(
+        options.directory,
+        members,
+        scope=scope,
+        verify=_verify_cleanup_member,
+        safe_source=partial(_safe_cleanup_source, options.directory),
+        stable=stable,
+        commit=partial(_commit_cleanup_group, state, registry, group),
+        recovery_root=_storage(options.directory),
+    )
+    if moved is None:
+        _refresh_rolled_back_claims(options.directory, state, registry, scope, members)
+        if not stable():
+            raise PhotosServiceException("Shared Library changed during recovery.")
+        return [RecoveryItem(entry.relative_path, "move-failed") for entry in group]
+    return [
+        RecoveryItem(item.member.entry.relative_path, "moved", item.recovery_id)
+        for item in moved
+    ]
 
 
 def shared_cleanup(
@@ -172,6 +173,7 @@ def shared_cleanup(
         SQLitePhotoSyncState(manifest, preview=not move) as state,
         SQLitePhotoSyncState(paths, preview=not move) as registry,
     ):
+        require_no_pending_cleanup(options.directory)
         if not state.has_owner(owner) or not state.get_sync_cursor():
             raise PhotosServiceException(
                 "A completed sync for this account is required."
@@ -183,22 +185,29 @@ def shared_cleanup(
             raise PhotosServiceException(
                 "Shared Library identity changed during inspection."
             )
-        for entry in entries:
-            if entry.asset_id not in missing:
-                continue
-            if not missing[entry.asset_id]:
-                results.append(RecoveryItem(entry.relative_path, "unconfirmed"))
-                continue
-            ready = previous.get(entry.asset_id) == missing[entry.asset_id]
-            if move and ready and _sync_cursor(library, None) != cursor:
-                raise PhotosServiceException("Shared Library changed before recovery.")
-            item = _review_entry(options, registry, scope, entry, move and ready)
-            if move and item.status == "candidate":
-                item = RecoveryItem(entry.relative_path, "awaiting-second-scan")
-            results.append(item)
-            if item.status == "moved":
-                state.delete_resource(entry.asset_id, entry.resource_key)
-                registry.delete_resource(_path_key(entry.relative_path), "path")
+
+        def stable() -> bool:
+            return (
+                _sync_cursor(library, None) == cursor
+                and _claim_scope(options, owner, library) == scope
+            )
+
+        for group in asset_groups(entries):
+            asset_id = group[0].asset_id
+            if asset_id in missing:
+                results.extend(
+                    _review_group(
+                        options,
+                        state,
+                        registry,
+                        scope,
+                        group,
+                        revision=missing[asset_id],
+                        previous=previous.get(asset_id),
+                        move=move,
+                        stable=stable,
+                    )
+                )
         if move:
             generation(state, missing)
     return results
@@ -238,7 +247,7 @@ def restore_photo(directory: Path, recovery_id: str) -> RecoveryItem:
     root = _storage(directory)
     if not re.fullmatch("[a-f0-9]{32}", recovery_id) or not root.is_dir():
         raise PhotosServiceException("Invalid Photos recovery ID.")
-    with lock_photo_destination(directory):
+    with lock_photo_destination(directory, allow_pending_cleanup=True):
         slot = root / recovery_id
         entry = _receipt(slot)
         source = slot / "media"

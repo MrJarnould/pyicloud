@@ -27,6 +27,8 @@ Releases from `2.0.0b6` up to `2.7.0` follow [Semantic Versioning](https://semve
 
 ### Fixed
 
+- Preserve whole Photos asset groups during Shared Library recovery and keep a durable receipt for interrupted moves.
+
 - Bind Shared Library recovery to the original CloudKit database and zone owner.
 
 - Photos sync and watch count complete assets for `--until-found` so a current still cannot hide a missing Live Photo video.
