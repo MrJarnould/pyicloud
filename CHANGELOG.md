@@ -15,6 +15,8 @@ Releases from `2.0.0b6` up to `2.7.0` follow [Semantic Versioning](https://semve
 
 ### Fixed
 
+- Fill missing JPEG EXIF dates without hiding existing metadata or overwriting timestamps. Preserve capture offsets and fractional seconds when available, and use historical offsets for typed XMP capture dates.
+
 - Photos recognizes JPEG XL, GIF, WebP, TIFF and AVIF images and exports readable XMP when text or timestamps are invalid.
 
 - Photos sync and watch count complete assets for `--until-found` so a current still cannot hide a missing Live Photo video.

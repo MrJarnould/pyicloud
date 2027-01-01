@@ -162,6 +162,24 @@ backup. Do not combine `--auto-delete` with `--keep-icloud-recent-days`.
   staged before publication. A failed sidecar write leaves the media and
   manifest in place so a later run can retry the metadata without duplicating
   the download. Keep the unmodified originals for archival use.
+
+  With `--set-exif-datetime`, sync fills missing JPEG DateTime, DateTimeOriginal
+  and DateTimeDigitized fields from the recorded capture time. Existing valid
+  dates and unrelated EXIF entries are preserved. Newly generated dates include
+  the capture's offset (when representable in minutes) and fractional seconds
+  when available. CloudKit's recorded historical offset is used instead of the
+  computer's current timezone, including for typed CloudKit records. Existing dates are never assigned guessed offsets.
+  Other media formats are untouched.
+
+  Malformed or ambiguous EXIF, an unavailable required capture date, a full EXIF
+  segment or a multi-picture JPEG that would need rewriting prevent publication
+  of that resource; the original in iCloud remains untouched. Rewriting is
+  opt-in, and existing local exports are never overwritten. The improved EXIF
+  policy uses separate sync state so older exports are not silently accepted as
+  repaired; existing files may receive alternate filenames on the first run
+  with the new policy. The JPEG is buffered for this opt-in transform. If the cloud capture date changes
+  after a local export is verified, existing files are not retroactively rewritten.
+
 - If an album yields a different number of distinct assets than its reported
   count, sync reports `incomplete-album-scan`, keeps downloaded files, skips
   cleanup and retries on the next run. Remote retention buffers the asset

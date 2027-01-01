@@ -15,11 +15,13 @@ import plistlib
 import re
 import secrets
 import stat
-import struct
-from typing import Any, cast
+from typing import Any
 from xml.etree import ElementTree
 import zlib
 
+from pyicloud.common.cloudkit.models import CKRecord, CKTimestampField
+
+from ._exif import update_exif_datetime
 from .mappers import decode_encrypted_text, record_field_value
 
 LOGGER = logging.getLogger(__name__)
@@ -42,7 +44,6 @@ RDF_DESCRIPTION = "rdf:Description"
 RDF_ABOUT = "rdf:about"
 # Canonical IPTC XMP namespace URI (not a network endpoint).
 IPTC_EXT_NS = "http://iptc.org/std/Iptc4xmpExt/2008-02-29/"  # noqa: S5332
-ExifIfd = dict[int, tuple[int, int, int]]
 
 
 @dataclass(slots=True)
@@ -102,50 +103,24 @@ def apply_align_raw_policy(resources: dict[str, Any], policy: str) -> dict[str, 
 
 
 def set_exif_datetime_if_missing(
-    path: Path, taken_at: datetime, *, strict: bool = False
+    path: Path, taken_at: datetime | None, *, strict: bool = False
 ) -> None:
-    """Write EXIF created timestamps for JPEGs that do not have them yet.
+    """Fill missing JPEG date tags without replacing existing EXIF metadata.
 
-    With ``strict=True``, read, EXIF parse, insertion and write failures are
-    raised instead of being logged and ignored.
+    Strict mode raises on unsafe, malformed or impossible edits before sync
+    publishes the staging file. Other media formats are intentionally untouched.
     """
-
     if path.suffix.lower() not in {".jpg", ".jpeg"}:
         return
     try:
         data = path.read_bytes()
+        updated = update_exif_datetime(jpeg_bytes=data, taken_at=taken_at)
+        if updated != data and path.write_bytes(updated) != len(updated):
+            raise OSError("Incomplete EXIF write")
     except OSError:
         if strict:
             raise
-        LOGGER.debug("Failed to read %s for EXIF update", path)
-        return
-
-    exif_payload, segments_valid = _jpeg_exif_status(data)
-    exif_ifd_tables = (
-        _parse_exif_ifd_tables(exif_payload) if exif_payload is not None else None
-    )
-    if strict and (
-        not segments_valid or (exif_payload is not None and exif_ifd_tables is None)
-    ):
-        raise OSError("Unable to parse EXIF timestamp")
-
-    if _jpeg_has_exif_datetime(data):
-        return
-
-    updated = _insert_exif_datetime_segment(
-        jpeg_bytes=data,
-        timestamp=taken_at.strftime("%Y:%m:%d %H:%M:%S"),
-    )
-    if updated is None:
-        LOGGER.debug("Failed to update EXIF datetime on %s", path)
-        return
-
-    try:
-        path.write_bytes(updated)  # noqa: S2083 - path validated by callers
-    except OSError:
-        if strict:
-            raise
-        LOGGER.debug("Failed to write %s after EXIF update", path)
+        LOGGER.debug("Failed to update EXIF datetime on %s", path, exc_info=True)
 
 
 def verified_xmp_sidecar(path: Path, asset_record: Any) -> bool:
@@ -374,21 +349,60 @@ def _extract_location(asset_record: Any) -> dict[str, Any]:
     }
 
 
+def _uses_capture_offset(record: Any, value: Any) -> bool:
+    # Typed CloudKit TIMESTAMP fields have already been decoded from epoch
+    # milliseconds into UTC datetimes. A plain datetime may have its own zone.
+    return (isinstance(value, (int, float)) and not isinstance(value, bool)) or (
+        isinstance(record, CKRecord)
+        and isinstance(record.fields.get_field("assetDate"), CKTimestampField)
+    )
+
+
+def capture_datetime_with_offset(
+    captured: datetime, record: Any, *, strict: bool = False
+) -> datetime | None:
+    """Apply the historical CloudKit read offset in seconds east of UTC.
+
+    For EXIF, an invalid offset leaves the known capture timestamp intact.
+    Lossless XMP verification instead rejects invalid offset metadata.
+    """
+    if record is None or not _uses_capture_offset(
+        record, record_field_value(record, "assetDate")
+    ):
+        return captured
+    offset = record_field_value(record, "timeZoneOffset")
+    if offset is None:
+        return captured
+    if isinstance(offset, bool) or not isinstance(offset, (int, float)):
+        return None if strict else captured
+    try:
+        seconds = int(offset)
+        if seconds != offset:
+            raise ValueError("Fractional capture offset")
+        zone = timezone(timedelta(seconds=seconds))
+        # Apple's stored asset offsets use seconds, unlike upload requests.
+        source = (
+            captured
+            if captured.tzinfo is not None
+            else captured.replace(tzinfo=timezone.utc)
+        )
+        return source.astimezone(zone)
+    except (OverflowError, OSError, ValueError):
+        return None if strict else captured
+
+
 def _extract_create_date(asset_record: Any) -> datetime | None:
     asset_date = record_field_value(asset_record, "assetDate")
     if isinstance(asset_date, datetime):
-        return asset_date
-    if isinstance(asset_date, bool) or not isinstance(asset_date, (int, float)):
+        captured = asset_date
+    elif isinstance(asset_date, bool) or not isinstance(asset_date, (int, float)):
         return None
-    offset = record_field_value(asset_record, "timeZoneOffset")
-    try:
-        offset_seconds = int(offset) if isinstance(offset, (int, float)) else 0
-        return datetime.fromtimestamp(
-            asset_date / 1000.0,
-            tz=timezone(timedelta(seconds=offset_seconds)),
-        )
-    except (OverflowError, OSError, ValueError):
-        return None
+    else:
+        try:
+            captured = datetime.fromtimestamp(asset_date / 1000.0, tz=timezone.utc)
+        except (OverflowError, OSError, ValueError):
+            return None
+    return capture_datetime_with_offset(captured, asset_record, strict=True)
 
 
 def _extract_rating(asset_record: Any) -> int | None:
@@ -531,234 +545,3 @@ def _render_xmp_xml(metadata: PhotoXmpMetadata) -> ElementTree.Element:  # noqa:
             rdf.append(description)
 
     return xml_doc
-
-
-def _jpeg_has_exif_datetime(jpeg_bytes: bytes) -> bool:
-    exif_payload = _extract_exif_payload(jpeg_bytes)
-    if exif_payload is None:
-        return False
-    exif_ifd_tables = _parse_exif_ifd_tables(exif_payload)
-    return exif_ifd_tables is not None and _has_exif_datetime(
-        exif_payload, exif_ifd_tables
-    )
-
-
-def _has_exif_datetime(
-    exif_payload: bytes,
-    exif_ifd_tables: tuple[ExifIfd, ExifIfd | None],
-) -> bool:
-    ifd0, exif_ifd = exif_ifd_tables
-    if any(_read_ascii_tag(exif_payload, ifd0, tag) for tag in (0x0132,)):
-        return True
-    return exif_ifd is not None and any(
-        _read_ascii_tag(exif_payload, exif_ifd, tag) for tag in (0x9003, 0x9004)
-    )
-
-
-def _jpeg_exif_status(jpeg_bytes: bytes) -> tuple[bytes | None, bool]:
-    """Return the first Exif payload and whether the JPEG markers are valid."""
-
-    if len(jpeg_bytes) < 4 or jpeg_bytes[:2] != b"\xff\xd8":
-        return None, False
-
-    index = 2
-    while index + 2 <= len(jpeg_bytes):
-        if jpeg_bytes[index] != 0xFF:
-            return None, False
-        marker = jpeg_bytes[index + 1]
-        if marker == 0xD9:
-            return None, True
-        segment = _jpeg_segment_bounds(jpeg_bytes, index)
-        if segment is None:
-            return None, False
-        payload_start, payload_end = segment
-        if marker == 0xDA:
-            return None, True
-        if (
-            marker == 0xE1
-            and jpeg_bytes[payload_start : payload_start + 6] == b"Exif\x00\x00"
-        ):
-            return jpeg_bytes[payload_start + 6 : payload_end], True
-        index = payload_end
-    return None, False
-
-
-def _jpeg_segment_bounds(jpeg_bytes: bytes, index: int) -> tuple[int, int] | None:
-    if index + 4 > len(jpeg_bytes):
-        return None
-    segment_length = struct.unpack(">H", jpeg_bytes[index + 2 : index + 4])[0]
-    if segment_length < 2 or index + 2 + segment_length > len(jpeg_bytes):
-        return None
-    return index + 4, index + 2 + segment_length
-
-
-def _extract_exif_payload(jpeg_bytes: bytes) -> bytes | None:
-    exif_payload, _ = _jpeg_exif_status(jpeg_bytes)
-    return exif_payload
-
-
-def _parse_exif_ifd_tables(
-    exif_payload: bytes,
-) -> tuple[ExifIfd, ExifIfd | None] | None:
-    byte_order = _tiff_byte_order(exif_payload)
-    if byte_order is None:
-        return None
-    ifd0_offset = _read_uint32(exif_payload, 4, byte_order)
-    if ifd0_offset is None:
-        return None
-    parsed = _parse_tiff_ifd(exif_payload, ifd0_offset)
-    if parsed is None:
-        return None
-    _, ifd0 = parsed
-    if _read_ascii_tag(exif_payload, ifd0, 0x0132):
-        return ifd0, None
-    exif_ifd_offset = _read_long_tag(exif_payload, ifd0, 0x8769)
-    if exif_ifd_offset is None:
-        return ifd0, None
-    parsed_exif = _parse_tiff_ifd(exif_payload, exif_ifd_offset)
-    if parsed_exif is None:
-        return None
-    return ifd0, parsed_exif[1]
-
-
-def _tiff_byte_order(exif_payload: bytes) -> bytes | None:
-    if len(exif_payload) < 2:
-        return None
-    if exif_payload[:2] == b"II":
-        return b"<"
-    if exif_payload[:2] == b"MM":
-        return b">"
-    return None
-
-
-def _insert_exif_datetime_segment(*, jpeg_bytes: bytes, timestamp: str) -> bytes | None:
-    if len(jpeg_bytes) < 2 or jpeg_bytes[:2] != b"\xff\xd8":
-        return None
-
-    ascii_timestamp = timestamp.encode("ascii") + b"\x00"
-    tiff = _build_exif_tiff(ascii_timestamp)
-    payload = b"Exif\x00\x00" + tiff
-    segment = b"\xff\xe1" + struct.pack(">H", len(payload) + 2) + payload
-    return jpeg_bytes[:2] + segment + jpeg_bytes[2:]
-
-
-def _build_exif_tiff(ascii_timestamp: bytes) -> bytes:
-    byte_order = b"II"
-    tiff_header = byte_order + struct.pack("<H", 42) + struct.pack("<I", 8)
-
-    ifd0_offset = 8
-    ifd0_size = 2 + (2 * 12) + 4
-    ifd0_data_offset = ifd0_offset + ifd0_size
-    exif_ifd_offset = ifd0_data_offset + len(ascii_timestamp)
-    exif_ifd_size = 2 + (2 * 12) + 4
-    exif_data_offset = exif_ifd_offset + exif_ifd_size
-    digitized_offset = exif_data_offset + len(ascii_timestamp)
-
-    ifd0 = [
-        _pack_ascii_entry(0x0132, len(ascii_timestamp), ifd0_data_offset),
-        _pack_long_entry(0x8769, exif_ifd_offset),
-    ]
-    exif_ifd = [
-        _pack_ascii_entry(0x9003, len(ascii_timestamp), exif_data_offset),
-        _pack_ascii_entry(0x9004, len(ascii_timestamp), digitized_offset),
-    ]
-
-    return (
-        tiff_header
-        + struct.pack("<H", len(ifd0))
-        + b"".join(ifd0)
-        + struct.pack("<I", 0)
-        + ascii_timestamp
-        + struct.pack("<H", len(exif_ifd))
-        + b"".join(exif_ifd)
-        + struct.pack("<I", 0)
-        + ascii_timestamp
-        + ascii_timestamp
-    )
-
-
-def _pack_ascii_entry(tag: int, count: int, offset: int) -> bytes:
-    return struct.pack("<HHI", tag, 2, count) + struct.pack("<I", offset)
-
-
-def _pack_long_entry(tag: int, value: int) -> bytes:
-    return struct.pack("<HHI", tag, 4, 1) + struct.pack("<I", value)
-
-
-def _parse_tiff_ifd(
-    exif_payload: bytes, offset: int
-) -> tuple[bytes, dict[int, tuple[int, int, int]]] | None:
-    if len(exif_payload) < 8 or offset + 2 > len(exif_payload):
-        return None
-    byte_order = exif_payload[:2]
-    if byte_order == b"II":
-        fmt = b"<"
-    elif byte_order == b"MM":
-        fmt = b">"
-    else:
-        return None
-
-    count = _read_uint16(exif_payload, offset, fmt)
-    if count is None:
-        return None
-    entries: dict[int, tuple[int, int, int]] = {}
-    entry_offset = offset + 2
-    for _ in range(count):
-        if entry_offset + 12 > len(exif_payload):
-            return None
-        tag = _read_uint16(exif_payload, entry_offset, fmt)
-        field_type = _read_uint16(exif_payload, entry_offset + 2, fmt)
-        item_count = _read_uint32(exif_payload, entry_offset + 4, fmt)
-        value_offset = _read_uint32(exif_payload, entry_offset + 8, fmt)
-        if (
-            tag is None
-            or field_type is None
-            or item_count is None
-            or value_offset is None
-        ):
-            return None
-        entries[int(tag)] = (int(field_type), int(item_count), int(value_offset))
-        entry_offset += 12
-    return fmt, entries
-
-
-def _read_ascii_tag(
-    exif_payload: bytes, ifd: dict[int, tuple[int, int, int]], tag: int
-) -> str | None:
-    entry = ifd.get(tag)
-    if entry is None:
-        return None
-    field_type, count, value_offset = entry
-    if field_type != 2 or count < 1:
-        return None
-    if count <= 4:
-        raw = struct.pack("<I", value_offset)[:count]
-    elif value_offset + count <= len(exif_payload):
-        raw = exif_payload[value_offset : value_offset + count]
-    else:
-        return None
-    return raw.rstrip(b"\x00").decode("ascii", errors="ignore") or None
-
-
-def _read_long_tag(
-    _exif_payload: bytes, ifd: dict[int, tuple[int, int, int]], tag: int
-) -> int | None:
-    entry = ifd.get(tag)
-    if entry is None:
-        return None
-    field_type, count, value_offset = entry
-    if field_type != 4 or count != 1:
-        return None
-    return value_offset
-
-
-def _read_uint16(data: bytes, offset: int, fmt: bytes) -> int | None:
-    if offset + 2 > len(data):
-        return None
-    return cast(int, struct.unpack(f"{fmt.decode()}H", data[offset : offset + 2])[0])
-
-
-def _read_uint32(data: bytes, offset: int, fmt: bytes) -> int | None:
-    if offset + 4 > len(data):
-        return None
-    return cast(int, struct.unpack(f"{fmt.decode()}I", data[offset : offset + 4])[0])

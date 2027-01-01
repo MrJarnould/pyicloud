@@ -969,9 +969,7 @@ def photos_sync(
     set_exif_datetime: bool = typer.Option(
         False,
         "--set-exif-datetime",
-        help=(
-            "Set JPEG EXIF created timestamps when the file does not already have them."
-        ),
+        help=("Fill missing JPEG EXIF timestamps while preserving existing metadata."),
     ),
     keep_icloud_recent_days: int | None = typer.Option(
         None,
@@ -1146,9 +1144,7 @@ def photos_watch(  # noqa: S3776
     set_exif_datetime: bool = typer.Option(
         False,
         "--set-exif-datetime",
-        help=(
-            "Set JPEG EXIF created timestamps when the file does not already have them."
-        ),
+        help=("Fill missing JPEG EXIF timestamps while preserving existing metadata."),
     ),
     keep_icloud_recent_days: int | None = typer.Option(
         None,

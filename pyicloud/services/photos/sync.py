@@ -26,6 +26,7 @@ from .constants import (
 from .exceptions import PhotosServiceException
 from .materialize import (
     apply_align_raw_policy,
+    capture_datetime_with_offset,
     set_exif_datetime_if_missing,
     verified_xmp_sidecar,
     write_xmp_sidecar,
@@ -88,6 +89,7 @@ class PhotoSyncOptions:
             "skip_videos": self.skip_videos,
             "skip_live_photos": self.skip_live_photos,
             "align_raw": self.align_raw,
+            **({"exif_policy": 2} if self.set_exif_datetime else {}),
         }
 
     def target_key(self) -> str:
@@ -512,9 +514,10 @@ def run_photo_sync(  # noqa: S3776
                     digest, edited, identity = _atomic_write_bytes(
                         target_path,
                         data,
-                        exif_date=_asset_datetime(asset, "asset_date")
+                        exif_date=_exif_capture_date(asset)
                         if options.set_exif_datetime
                         else None,
+                        exif_requested=options.set_exif_datetime,
                     )
                 except OSError:
                     sync_complete = False
@@ -1031,7 +1034,11 @@ def _verified_file(path: Path, entry: SyncedPhotoResource) -> bool:
 
 
 def _atomic_write_bytes(
-    path: Path, data: bytes, *, exif_date: datetime | None = None
+    path: Path,
+    data: bytes,
+    *,
+    exif_date: datetime | None = None,
+    exif_requested: bool = False,
 ) -> tuple[str, bool, str]:
     """Stage bytes and optional metadata, then publish without overwriting."""
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -1044,7 +1051,7 @@ def _atomic_write_bytes(
             handle.flush()
             os.fsync(handle.fileno())
         staged = Path(temp_path)
-        if exif_date is not None:
+        if exif_requested or exif_date is not None:
             set_exif_datetime_if_missing(staged, exif_date, strict=True)
         if not staged.stat().st_size:
             raise OSError("Empty staged photo")
@@ -1111,6 +1118,18 @@ def _asset_datetime(asset: Any, *attrs: str) -> datetime | None:
             return value.replace(tzinfo=timezone.utc)
         return value
     return None
+
+
+def _exif_capture_date(asset: Any) -> datetime | None:
+    """Use recorded capture time without falling back to a fabricated epoch."""
+    captured = (
+        asset.recorded_asset_date
+        if hasattr(asset, "recorded_asset_date")
+        else getattr(asset, "asset_date", None)
+    )
+    if not isinstance(captured, datetime):
+        return None
+    return capture_datetime_with_offset(captured, getattr(asset, "_asset_record", None))
 
 
 def _should_delete_remote_asset(

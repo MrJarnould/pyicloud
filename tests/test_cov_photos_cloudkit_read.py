@@ -24,6 +24,17 @@ import pytest
 
 from pyicloud.common.cloudkit import CKRecord
 from pyicloud.common.cloudkit.models import CKAssetToken
+from pyicloud.services.photos._exif import (
+    _extract_exif_payload,
+    _jpeg_has_exif_datetime,
+    _parse_tiff_ifd,
+    _read_ascii_tag,
+    _read_long_tag,
+    _read_uint16,
+    _read_uint32,
+    _tiff_byte_order,
+    update_exif_datetime,
+)
 from pyicloud.services.photos.constants import DirectionEnum, ListTypeEnum
 from pyicloud.services.photos.mappers import (
     _master_asset_groups,
@@ -40,23 +51,13 @@ from pyicloud.services.photos.mappers import (
 )
 from pyicloud.services.photos.materialize import (
     PhotoXmpMetadata,
-    _build_exif_tiff,
     _decode_field_bytes,
     _extract_create_date,
-    _extract_exif_payload,
     _extract_keywords,
     _extract_location,
     _extract_orientation,
     _extract_rating,
-    _insert_exif_datetime_segment,
-    _jpeg_has_exif_datetime,
-    _parse_tiff_ifd,
-    _read_ascii_tag,
-    _read_long_tag,
-    _read_uint16,
-    _read_uint32,
     _render_xmp_xml,
-    _tiff_byte_order,
     _xmp_bytes,
     apply_align_raw_policy,
     build_xmp_metadata,
@@ -497,8 +498,8 @@ def test_set_exif_datetime_if_missing_paths() -> None:
 
     with_exif = MagicMock()
     with_exif.suffix = ".jpg"
-    with_exif.read_bytes.return_value = _insert_exif_datetime_segment(
-        jpeg_bytes=b"\xff\xd8\xff\xd9", timestamp="2026:01:01 00:00:00"
+    with_exif.read_bytes.return_value = update_exif_datetime(
+        jpeg_bytes=b"\xff\xd8\xff\xd9", taken_at=TAKEN_AT
     )
     set_exif_datetime_if_missing(cast(Path, with_exif), TAKEN_AT)
     with_exif.write_bytes.assert_not_called()
@@ -854,20 +855,20 @@ def test_tiff_byte_order_paths() -> None:
     assert _tiff_byte_order(b"invalid") is None
 
 
-def test_insert_exif_datetime_segment_paths() -> None:
+def test_update_exif_datetime_paths() -> None:
     """Insert exif datetime segment paths."""
-    assert _insert_exif_datetime_segment(jpeg_bytes=b"\x00\x00", timestamp="x") is None
-    updated = _insert_exif_datetime_segment(
-        jpeg_bytes=b"\xff\xd8\xff\xd9", timestamp="2026:01:01 00:00:00"
-    )
+    with pytest.raises(OSError, match="Unable to parse"):
+        update_exif_datetime(jpeg_bytes=b"\x00\x00", taken_at=TAKEN_AT)
+    updated = update_exif_datetime(jpeg_bytes=b"\xff\xd8\xff\xd9", taken_at=TAKEN_AT)
     assert updated is not None
     assert updated.startswith(b"\xff\xd8\xff\xe1")
 
 
 def test_build_exif_tiff_is_deterministic() -> None:
     """Build exif tiff is deterministic."""
-    first = _build_exif_tiff(b"abc\x00")
-    second = _build_exif_tiff(b"abc\x00")
+    jpeg = b"\xff\xd8\xff\xd9"
+    first = update_exif_datetime(jpeg_bytes=jpeg, taken_at=TAKEN_AT)
+    second = update_exif_datetime(jpeg_bytes=jpeg, taken_at=TAKEN_AT)
     assert first == second
 
 
@@ -959,7 +960,7 @@ def test_strict_exif_errors() -> None:
 
 
 def test_ifd0_datetime_with_unparseable_exif_ifd_is_preserved() -> None:
-    """A valid IFD0 DateTime is not ignored because the Exif IFD pointer is bad."""
+    """Malformed Exif IFD pointers prevent edits even with a valid IFD0 date."""
 
     data_offset = 8 + 2 + 2 * 12 + 4
     ifd0 = (
@@ -970,13 +971,14 @@ def test_ifd0_datetime_with_unparseable_exif_ifd_is_preserved() -> None:
         + EXIF_TIMESTAMP_BYTES
     )
     jpeg_bytes = _jpeg_with_exif(b"II*\x00" + struct.pack("<I", 8) + ifd0)
-    assert _jpeg_has_exif_datetime(jpeg_bytes) is True
+    assert _jpeg_has_exif_datetime(jpeg_bytes) is False
 
     path = MagicMock()
     path.suffix = ".jpg"
     path.read_bytes.return_value = jpeg_bytes
     set_exif_datetime_if_missing(cast(Path, path), TAKEN_AT)
-    set_exif_datetime_if_missing(cast(Path, path), TAKEN_AT, strict=True)
+    with pytest.raises(OSError, match="Unable to parse"):
+        set_exif_datetime_if_missing(cast(Path, path), TAKEN_AT, strict=True)
     path.write_bytes.assert_not_called()
 
 
@@ -1016,3 +1018,36 @@ def test_xmp_repairs_only_invalid_xml_text() -> None:
     assert "c\ufffdd" in values
     assert "e\ufffdf" in values
     assert "g\ufffdh" in values
+
+
+@pytest.mark.parametrize(
+    "offset, expected",
+    [
+        (7200, timedelta(hours=2)),
+        (-12600, timedelta(hours=-3, minutes=-30)),
+        (0, timedelta(0)),
+        (86400, None),
+    ],
+)
+def test_xmp_typed_cloudkit_capture_offset(
+    offset: int, expected: timedelta | None
+) -> None:
+    """Typed TIMESTAMP fields carry UTC but need the separate historical offset."""
+    record = CKRecord.model_validate({
+        "recordName": "asset",
+        "recordType": "CPLAsset",
+        "fields": {
+            "assetDate": {
+                "type": "TIMESTAMP",
+                "value": int(TAKEN_AT.timestamp() * 1000),
+            },
+            "timeZoneOffset": {"type": "INT64", "value": offset},
+        },
+    })
+    date = _extract_create_date(record)
+    if expected is None:
+        assert date is None
+    else:
+        assert date is not None
+        assert date.utcoffset() == expected
+        assert date.astimezone(UTC) == TAKEN_AT

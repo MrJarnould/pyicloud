@@ -32,6 +32,7 @@ from pyicloud.services.photos import (
 )
 from pyicloud.services.photos import materialize as materialize_module
 from pyicloud.services.photos import sync as sync_module
+from pyicloud.services.photos._exif import _jpeg_has_exif_datetime
 from pyicloud.services.photos.state import (
     MemoryPhotoSyncState,
     SQLitePhotoSyncState,
@@ -1031,7 +1032,7 @@ def test_jpeg_has_exif_datetime_reads_big_endian_ifd_offsets() -> None:
     segment = b"\xff\xe1" + struct.pack(">H", len(payload) + 2) + payload
     jpeg_bytes = b"\xff\xd8" + segment + b"\xff\xd9"
 
-    assert materialize_module._jpeg_has_exif_datetime(jpeg_bytes) is True
+    assert _jpeg_has_exif_datetime(jpeg_bytes) is True
 
 
 def test_apply_local_metadata_skips_mutations_for_preview_modes() -> None:
@@ -2484,3 +2485,127 @@ def test_until_found_respects_skipped_video() -> None:
         _sync_case(folder, [live, later], skip_videos=True, until_found=1)
         assert live.downloaded_versions == ["original"]
         assert not later.downloaded_versions
+
+
+def test_exif_sync_retries_missing_capture_date_and_preserves_existing_exports() -> (
+    None
+):
+    """An incomplete transform is never sealed; the new policy isolates old state."""
+    with _review_temp() as folder:
+        asset = DummyAsset("a", "a.jpg", payloads={"original": MINIMAL_JPEG})
+        original = _sync_case(folder, [asset])
+        assert original.downloaded_count == 1
+        asset.asset_date = None
+        failed = _sync_case(folder, [asset], set_exif_datetime=True)
+        assert failed.downloaded_count == 0
+        assert failed.state_path != original.state_path
+        assert (folder / "a.jpg").read_bytes() == MINIMAL_JPEG
+        with SQLitePhotoSyncState(Path(failed.state_path)) as state:
+            assert state.get_sync_cursor() is None
+            assert state.resource_count() == 0
+        asset.asset_date = datetime(
+            2026, 12, 31, 22, 30, 0, 123000, tzinfo=timezone.utc
+        )
+        asset._asset_record = {
+            "fields": {
+                "assetDate": {"value": int(asset.asset_date.timestamp() * 1000)},
+                "timeZoneOffset": {"value": 7200},
+            }
+        }
+        result = _sync_case(folder, [asset], set_exif_datetime=True)
+        assert result.downloaded_count == 1
+        assert result.state_path == failed.state_path
+        assert result.items[0].path != "a.jpg"
+        data = (folder / result.items[0].path).read_bytes()
+        assert b"2027:01:01 00:30:00" in data
+        assert b"+02:00" in data and b"123000" in data
+        assert (folder / "a.jpg").read_bytes() == MINIMAL_JPEG
+        again = _sync_case(folder, [asset], set_exif_datetime=True)
+        assert again.downloaded_count == 0
+        assert len(list(folder.glob("*.jpg"))) == 2
+
+
+@pytest.mark.parametrize("offset", [None, True, 86400, -86400, "7200"])
+def test_exif_capture_date_ignores_invalid_offset(offset: Any) -> None:
+    """An invalid read offset cannot substitute the host timezone."""
+    date = datetime(2026, 12, 31, 23, tzinfo=timezone.utc)
+    asset = DummyAsset(
+        "a",
+        "a.jpg",
+        asset_date=date,
+        asset_record={
+            "fields": {"assetDate": {"value": 0}, "timeZoneOffset": {"value": offset}}
+        },
+    )
+    assert sync_module._exif_capture_date(asset) == date
+
+
+def test_exif_capture_date_preserves_typed_datetime() -> None:
+    """A timezone-aware record is not reinterpreted as a raw numeric date."""
+    date = datetime(2026, 1, 1, 23, tzinfo=timezone(timedelta(hours=-5)))
+    asset = DummyAsset(
+        "a",
+        "a.jpg",
+        asset_date=date,
+        asset_record={
+            "fields": {"assetDate": {"value": date}, "timeZoneOffset": {"value": 7200}}
+        },
+    )
+    assert sync_module._exif_capture_date(asset) is date
+
+
+def test_exif_capture_date_handles_unrepresentable_local_time() -> None:
+    """Fall back to the known instant on an overflowing timezone conversion."""
+    date = datetime.max.replace(tzinfo=timezone.utc)
+    asset = DummyAsset(
+        "a",
+        "a.jpg",
+        asset_date=date,
+        asset_record={
+            "fields": {"assetDate": {"value": 0}, "timeZoneOffset": {"value": 7200}}
+        },
+    )
+    assert sync_module._exif_capture_date(asset) == date
+
+
+def test_exif_capture_date_keeps_naive_timestamp_without_guessing_zone() -> None:
+    """Use the cloud offset only with an epoch-style timestamp."""
+    date = datetime(2026, 1, 1, 12, 0)
+    asset = DummyAsset("a", "a.jpg", asset_date=date)
+    assert sync_module._exif_capture_date(asset) is date
+    with patch.object(asset, "_asset_record", None):
+        assert sync_module._exif_capture_date(asset) is date
+    asset._asset_record = {
+        "fields": {"assetDate": {"value": 0}, "timeZoneOffset": {"value": 3600}}
+    }
+    assert sync_module._exif_capture_date(asset) == datetime(
+        2026, 1, 1, 13, tzinfo=timezone(timedelta(hours=1))
+    )
+
+
+def test_exif_typed_cloudkit_capture_offset() -> None:
+    """The real CloudKit record path applies its decoded timestamp's offset."""
+    captured = datetime(2026, 12, 31, 23, 30, tzinfo=timezone.utc)
+    record = CKRecord.model_validate({
+        "recordName": "asset",
+        "recordType": "CPLAsset",
+        "fields": {
+            "assetDate": {
+                "type": "TIMESTAMP",
+                "value": int(captured.timestamp() * 1000),
+            },
+            "timeZoneOffset": {"type": "INT64", "value": 7200},
+        },
+    })
+    with _review_temp() as folder:
+        asset = DummyAsset(
+            "typed",
+            "typed.jpg",
+            asset_date=captured,
+            payloads={"original": MINIMAL_JPEG},
+        )
+        with patch.object(asset, "_asset_record", record):
+            result = _sync_case(folder, [asset], set_exif_datetime=True)
+        assert result.downloaded_count == 1
+        data = (folder / result.items[0].path).read_bytes()
+        assert b"2027:01:01 01:30:00" in data and b"+02:00" in data
