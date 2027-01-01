@@ -10,7 +10,7 @@ from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 import errno
 import os
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 import sqlite3
 import stat
 import struct
@@ -32,6 +32,7 @@ from pyicloud.services.photos import (
 )
 from pyicloud.services.photos import materialize as materialize_module
 from pyicloud.services.photos import sync as sync_module
+from pyicloud.services.photos._destinations import DestinationRoots
 from pyicloud.services.photos.constants import DirectionEnum, ListTypeEnum
 from pyicloud.services.photos.state import (
     MemoryPhotoSyncState,
@@ -2593,6 +2594,7 @@ def test_photo_capture_window_selection() -> None:
     "settings",
     [
         {"video_directory": "../other"},
+        {"video_directory": "folder/.pyicloud-state/other"},
         {"screenshot_directory": "/absolute"},
         {"live_photo_directory": ".PYICLOUD-STATE/other"},
         {"videos_only": True, "skip_videos": True},
@@ -2971,3 +2973,380 @@ def test_latest_accepts_large_count_and_uses_server_rank_without_timestamp() -> 
         result = _sync_case(folder, [asset], latest=10**30, dry_run=True)
         assert [item.asset_id for item in result.items] == ["one"]
         assert result.listed_count == 1
+
+
+def test_external_photo_roots_and_preview() -> None:
+    """Route media and metadata to their roots without creating anything in preview."""
+    with _review_temp() as folder:
+        folder = folder.resolve()
+        main, videos, screens, motion = (
+            folder / name for name in ("photos", "videos", "screens", "motion")
+        )
+        live = _live_sync_asset()
+        movie = DummyAsset("movie", "Film.MOV", item_type="movie")
+        screenshot = DummyAsset("screen", "Screen.png")
+        settings: dict[str, Any] = {
+            "video_root": videos,
+            "screenshot_root": screens,
+            "live_photo_root": motion,
+            "video_directory": "Films",
+            "folder_structure": "all",
+            "xmp_sidecar": True,
+        }
+        with patch.object(screenshot, "is_screenshot", True, create=True):
+            assets = [live, movie, screenshot]
+            preview = _sync_case(main, assets, dry_run=True, **settings)
+            expected = {
+                "all/live.jpg",
+                str(motion / "all/live.mov"),
+                str(videos / "Films/all/Film.MOV"),
+                str(screens / "all/Screen.png"),
+            }
+            assert {item.path for item in preview.items} == expected
+            assert not list(folder.iterdir())
+            result = _sync_case(main, assets, **settings)
+            assert result.downloaded_count == 4
+            assert {item.path for item in result.items} == expected
+            for locator in expected:
+                assert (main / locator).is_file()
+            assert (screens / "all/Screen.png.xmp").is_file()
+            for root in (main, videos, screens, motion):
+                assert (root / ".pyicloud-state/paths.sqlite3").is_file()
+            with create_photo_sync_state(
+                videos / ".pyicloud-state/paths.sqlite3"
+            ) as registry:
+                claims = list(registry.iter_resources())
+                assert [claim.relative_path for claim in claims] == [
+                    "Films/all/Film.MOV"
+                ]
+                assert claims[0].asset_id == "films/all/film.mov"
+            repeated = _sync_case(main, assets, **settings)
+            assert repeated.downloaded_count == 0
+            assert repeated.skipped_count == 4
+
+
+def test_external_photo_root_shared_ownership() -> None:
+    """A missing file's registry claim also protects against other sync targets."""
+    with _review_temp() as folder:
+        folder = folder.resolve()
+        root = folder / "movies"
+        movie = DummyAsset("first", "film.mov", item_type="movie")
+        first = _sync_case(folder / "first", [movie], video_root=root)
+        assert first.downloaded_count == 1
+        path = root / "film.mov"
+        path.unlink()
+        asset = DummyAsset("second", "film.mov", item_type="movie")
+        second = _sync_case(root, [asset])
+        assert second.downloaded_count == 1
+        assert second.items[0].path != path.name
+        assert not path.exists()
+        again = _sync_case(folder / "first", [movie], video_root=root)
+        assert again.downloaded_count == 1
+        assert path.read_bytes() == b"first:original"
+        assert (root / second.items[0].path).read_bytes() == b"second:original"
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "relative",
+        "main",
+        "nested",
+        "parent",
+        "alias",
+        "state",
+        "reserved",
+        "delete",
+        "retention",
+    ],
+)
+def test_external_photo_root_invalid_options(case: str) -> None:
+    """Reject ambiguous namespaces and destructive custom routes before any IO."""
+    with _review_temp() as folder:
+        folder = folder.resolve()
+        main, movies, state = folder / "photos", folder / "movies", folder / "state"
+        options: dict[str, Any] = {"video_root": movies, "state_dir": state}
+        if case == "relative":
+            options["video_root"] = Path("movies")
+        elif case == "main":
+            options["video_root"] = main
+        elif case == "nested":
+            options["video_root"] = main / "movies"
+        elif case == "parent":
+            options["video_root"] = folder
+        elif case == "alias":
+            options["screenshot_root"] = folder / "MOVIES" / "nested"
+        elif case == "state":
+            options["video_root"] = state
+        elif case == "reserved":
+            options["video_root"] = folder / ".PYICLOUD-STATE" / "movies"
+        elif case == "delete":
+            options["auto_delete"] = True
+        else:
+            options["keep_icloud_recent_days"] = 1
+        with pytest.raises(PhotosServiceException):
+            _sync_case(main, [], **options)
+        assert not list(folder.iterdir())
+
+
+def test_external_photo_roots_lock_order_and_busy_writer() -> None:
+    """Shared roots are locked only once, and all locks precede state writes."""
+    with _review_temp() as folder:
+        folder = folder.resolve()
+        main, external = folder / "z-photos", folder / "a-motion"
+        options: dict[str, Any] = {"video_root": external, "live_photo_root": external}
+        recorded: list[tuple[str, Path]] = []
+
+        @contextmanager
+        def logging_lock(path: Path) -> Generator[None, None, None]:
+            with lock_photo_destination(path):
+                recorded.append(("enter", path))
+                try:
+                    yield
+                finally:
+                    recorded.append(("exit", path))
+
+        with (
+            lock_photo_destination(main),
+            patch.object(sync_module, "lock_photo_destination", logging_lock),
+            pytest.raises(PhotosServiceException, match="destination lock"),
+        ):
+            _sync_case(main, [], **options)
+        assert recorded == [("enter", external), ("exit", external)]
+        assert not (external / ".pyicloud-state/paths.sqlite3").exists()
+        assert not (main / ".pyicloud-state/paths.sqlite3").exists()
+        recorded.clear()
+        with patch.object(sync_module, "lock_photo_destination", logging_lock):
+            _sync_case(main, [], **options)
+        assert recorded == [
+            ("enter", external),
+            ("enter", main),
+            ("exit", main),
+            ("exit", external),
+        ]
+
+
+@pytest.mark.parametrize("redirect", ["directory", "registry", "lock"])
+def test_external_photo_root_redirected_state(redirect: str) -> None:
+    """Refuse symlinked lock and registry files before opening any root."""
+    with _review_temp() as folder:
+        folder = folder.resolve()
+        main, external = folder / "main", folder / "external"
+        destination = folder / "outside"
+        destination.mkdir()
+        state = external / ".pyicloud-state"
+        external.mkdir()
+        if redirect == "directory":
+            state.symlink_to(destination, target_is_directory=True)
+        else:
+            state.mkdir()
+            name = "writer.sqlite3" if redirect == "lock" else "paths.sqlite3"
+            (state / name).symlink_to(destination / name)
+        with pytest.raises(
+            PhotosServiceException, match="redirected destination sync state"
+        ):
+            _sync_case(main, [], video_root=external, dry_run=True)
+        assert not main.exists()
+        assert not list(destination.iterdir())
+
+
+def test_external_photo_root_xmp_only() -> None:
+    """Metadata-only movie export does not download media or create a claim."""
+    with _review_temp() as folder:
+        folder = folder.resolve()
+        main, external = folder / "main", folder / "videos"
+        asset = DummyAsset("movie", "film.mov", item_type="movie")
+        result = _sync_case(main, [asset], video_root=external, xmp_only=True)
+        assert result.exported_count == 1
+        assert result.items[0].path == str(external / "film.mov.xmp")
+        assert (external / "film.mov.xmp").is_file()
+        assert not (external / "film.mov").exists()
+        assert not asset.downloaded_versions
+        with create_photo_sync_state(
+            external / ".pyicloud-state/paths.sqlite3"
+        ) as registry:
+            assert not list(registry.iter_resources())
+
+
+@pytest.mark.parametrize(
+    "relative", ["../escaped.mov", ".pyicloud-state/paths.sqlite3", ""]
+)
+def test_external_photo_root_invalid_manifest_locator(relative: str) -> None:
+    """Manifest paths are validated inside the selected namespace."""
+    with _review_temp() as folder:
+        folder = folder.resolve()
+        roots = sync_module._destination_roots(
+            PhotoSyncOptions(folder / "main", video_root=folder / "videos")
+        )
+        with pytest.raises(PhotosServiceException):
+            sync_module._destination_target(
+                roots, str(folder / "videos") + "/" + relative
+            )
+        with pytest.raises(PhotosServiceException, match="outside configured"):
+            sync_module._destination_target(roots, str(folder / "outside.mov"))
+
+
+def test_external_photo_root_alias_and_redirected_path() -> None:
+    """Canonical root aliases share a registry, but a redirected child is unsafe."""
+    with _review_temp() as folder:
+        folder = folder.resolve()
+        main, videos, alias = folder / "main", folder / "videos", folder / "alias"
+        videos.mkdir()
+        alias.symlink_to(videos, target_is_directory=True)
+        options = PhotoSyncOptions(main, video_root=videos, live_photo_root=alias)
+        roots = sync_module._destination_roots(options)
+        assert roots.external == (videos,)
+        assert (
+            options.target_key()
+            == PhotoSyncOptions(
+                main, video_root=videos, live_photo_root=videos
+            ).target_key()
+        )
+        (videos / "route").symlink_to(folder, target_is_directory=True)
+        movie = DummyAsset("movie", "film.mov", item_type="movie")
+        result = _sync_case(main, [movie], video_root=alias, video_directory="route")
+        assert not result.downloaded_count
+        assert not (folder / "film.mov").exists()
+        assert result.items[0].reason == "unsafe-path"
+
+
+def test_external_photo_root_publication_is_local() -> None:
+    """Stage each payload in its own destination, never link between roots."""
+    with _review_temp() as folder:
+        folder = folder.resolve()
+        main, videos = folder / "main", folder / "videos"
+        image = DummyAsset("still", "still.jpg")
+        movie = DummyAsset("movie", "movie.mov", item_type="movie")
+        real_link = os.link
+
+        def local_link(source: str | Path, destination: str | Path) -> None:
+            assert Path(source).parent == Path(destination).parent
+            real_link(source, destination)
+
+        with patch.object(os, "link", side_effect=local_link):
+            result = _sync_case(main, [image, movie], video_root=videos)
+        assert result.downloaded_count == 2
+        assert (main / "still.jpg").read_bytes() == b"still:original"
+        assert (videos / "movie.mov").read_bytes() == b"movie:original"
+
+
+def test_external_photo_root_invalid_or_changed_directory() -> None:
+    """Invalid or changed destinations must not resolve to an unrelated directory."""
+    with _review_temp() as folder:
+        folder = folder.resolve()
+        main, root = folder / "main", folder / "root"
+        root.write_bytes(b"file")
+        with pytest.raises(PhotosServiceException, match="Invalid or redirected"):
+            _sync_case(main, [], video_root=root)
+        root.unlink()
+        root.mkdir()
+        roots = sync_module._destination_roots(PhotoSyncOptions(main, video_root=root))
+        with pytest.raises(PhotosServiceException, match="non-canonical"):
+            sync_module._destination_target(roots, str(root) + "//film.mov")
+        with (
+            patch.object(Path, "resolve", side_effect=RuntimeError("root loop")),
+            pytest.raises(PhotosServiceException, match="Cannot resolve"),
+        ):
+            sync_module._destination_roots(PhotoSyncOptions(main, video_root=root))
+        root.rmdir()
+        root.symlink_to(folder, target_is_directory=True)
+        with pytest.raises(
+            PhotosServiceException, match="redirected Photos destination root"
+        ):
+            sync_module._destination_target(roots, str(root / "film.mov"))
+
+
+def test_external_photo_root_revoked_claim_requires_new_name() -> None:
+    """A same-byte replacement without this root's claim is not adopted as current."""
+    with _review_temp() as folder:
+        folder = folder.resolve()
+        main, root = folder / "photos", folder / "movies"
+        movie = DummyAsset("movie", "film.mov", item_type="movie")
+        assert _sync_case(main, [movie], video_root=root).downloaded_count == 1
+        path = root / "film.mov"
+        with create_photo_sync_state(
+            root / ".pyicloud-state/paths.sqlite3"
+        ) as registry:
+            registry.delete_resource("film.mov", "path")
+        result = _sync_case(main, [movie], video_root=root)
+        assert result.downloaded_count == 1
+        assert result.items[0].path != str(path)
+        assert path.read_bytes() == b"movie:original"
+
+
+@pytest.mark.parametrize("kind", ["state-file", "registry-directory", "lock-directory"])
+def test_external_photo_root_invalid_state_type(kind: str) -> None:
+    """A state path must not be a file in place of a directory or vice versa."""
+    with _review_temp() as folder:
+        folder = folder.resolve()
+        root = folder / "movies"
+        root.mkdir()
+        state = root / ".pyicloud-state"
+        if kind == "state-file":
+            state.write_bytes(b"untouched")
+        else:
+            state.mkdir()
+            (
+                state
+                / (
+                    "paths.sqlite3"
+                    if kind == "registry-directory"
+                    else "writer.sqlite3"
+                )
+            ).mkdir()
+        with pytest.raises(
+            PhotosServiceException, match="Invalid Photos destination sync state"
+        ):
+            _sync_case(folder / "main", [], video_root=root)
+        assert not (folder / "main").exists()
+
+
+def test_windows_destination_locator() -> None:
+    """Preserve native drive and UNC namespaces, not POSIX-only absolute tests."""
+    main = cast(Path, PureWindowsPath("C:/photos"))
+    movies = cast(Path, PureWindowsPath("D:/movies"))
+    motion = cast(Path, PureWindowsPath("//server/share/motion"))
+    roots = DestinationRoots(main, (movies, motion))
+    with (
+        patch("pyicloud.services.photos._destinations.Path", PureWindowsPath),
+        patch(
+            "pyicloud.services.photos._destinations._resolve_root",
+            side_effect=lambda path: path,
+        ),
+    ):
+        assert roots.location("D:/movies/film.mov") == (movies, "film.mov")
+        assert roots.location("//server/share/motion/live.mov") == (motion, "live.mov")
+        assert roots.location("still.jpg") == (main, "still.jpg")
+        with pytest.raises(PhotosServiceException, match="drive-relative"):
+            roots.location("D:film.mov")
+
+
+def test_external_photo_root_publication_failure_preserves_completed_file() -> None:
+    """A failed publication on one root leaves already published media intact."""
+    with _review_temp() as folder:
+        folder = folder.resolve()
+        main, videos = folder / "main", folder / "videos"
+        image = DummyAsset("still", "still.jpg")
+        movie = DummyAsset("movie", "movie.mov", item_type="movie")
+        real_link = os.link
+
+        def fail_movie(source: str | Path, destination: str | Path) -> None:
+            if Path(destination).parent == videos:
+                raise OSError(errno.EXDEV, "simulated publication failure")
+            real_link(source, destination)
+
+        with (
+            patch.object(os, "link", side_effect=fail_movie),
+            pytest.raises(PhotosServiceException, match="requires hard-link support"),
+        ):
+            _sync_case(main, [image, movie], video_root=videos)
+        assert (main / "still.jpg").read_bytes() == b"still:original"
+        assert not (videos / "movie.mov").exists()
+        assert not list(videos.glob(".pyicloud-sync-*"))
+        with create_photo_sync_state(
+            PhotoSyncOptions(main, video_root=videos).state_path()
+        ) as state:
+            assert state.get_sync_cursor() is None
+        recovered = _sync_case(main, [image, movie], video_root=videos)
+        assert recovered.downloaded_count == 1
+        assert (videos / "movie.mov").read_bytes() == b"movie:original"

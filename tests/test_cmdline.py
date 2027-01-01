@@ -7711,3 +7711,44 @@ def test_photos_invalid_latest_cli(command: str, flags: list[str]) -> None:
         )
     assert result.exit_code != 0
     resolve.assert_not_called()
+
+
+@pytest.mark.parametrize("command", ["sync", "watch"])
+def test_photos_external_roots_cli(command: str) -> None:
+    """Pass the root options through sync and watch and reject overlapping roots."""
+    extra = ["--iterations", "1"] if command == "watch" else []
+    directory = TEST_ROOT / "photos-independent"
+    root = TEST_ROOT / "photo-movies"
+    result = _invoke(
+        FakeAPI(),
+        "photos",
+        command,
+        "--directory",
+        str(directory),
+        "--video-root",
+        str(root),
+        "--screenshot-root",
+        str(root),
+        "--live-photo-root",
+        str(TEST_ROOT / "motion"),
+        "--dry-run",
+        *extra,
+        output_format="json",
+    )
+    assert result.exit_code == 0, result.exception
+    assert not directory.exists()
+    assert not root.exists()
+    with patch("pyicloud.cli.commands.photos._resolve_photos_service") as resolve:
+        result = _invoke(
+            FakeAPI(),
+            "photos",
+            command,
+            "--directory",
+            str(directory),
+            "--video-root",
+            str(directory / "videos"),
+            *extra,
+        )
+    assert result.exit_code != 0
+    assert "must not overlap" in str(result.exception)
+    resolve.assert_not_called()

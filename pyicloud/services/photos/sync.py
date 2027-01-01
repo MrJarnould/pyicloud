@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Generator, Iterable, Iterator, Sized
-from contextlib import closing, nullcontext
+from contextlib import ExitStack, closing
 from dataclasses import dataclass, field, replace
 from datetime import date, datetime, timedelta, timezone
 import errno
@@ -22,6 +22,7 @@ from typing import Any, cast
 import unicodedata
 
 from ._dates import _date_bound_utc
+from ._destinations import DestinationRoots
 from .constants import (
     legacy_shared_stream_unsupported_message,
     unsupported_shared_library_album_message,
@@ -86,6 +87,9 @@ class PhotoSyncOptions:
     live_photo_directory: str = ""
     xmp_only: bool = False
     latest: int | None = None
+    video_root: Path | None = None
+    screenshot_root: Path | None = None
+    live_photo_root: Path | None = None
 
     def selection_payload(self) -> dict[str, Any]:
         """Keep legacy target keys unchanged when selection is disabled."""
@@ -103,6 +107,15 @@ class PhotoSyncOptions:
             "video_directory": self.video_directory,
             "screenshot_directory": self.screenshot_directory,
             "live_photo_directory": self.live_photo_directory,
+            **{
+                key: str(root.resolve())
+                for key, root in (
+                    ("video_root", self.video_root),
+                    ("screenshot_root", self.screenshot_root),
+                    ("live_photo_root", self.live_photo_root),
+                )
+                if root is not None
+            },
             "xmp_only": self.xmp_only,
             "latest": self.latest,
         }
@@ -252,6 +265,14 @@ def _validate_latest(options: PhotoSyncOptions) -> None:
         raise PhotosServiceException("--latest conflicts with --until-found.")
 
 
+def _destination_roots(options: PhotoSyncOptions) -> DestinationRoots:
+    return DestinationRoots.from_paths(
+        options.directory,
+        options.state_root(),
+        (options.video_root, options.screenshot_root, options.live_photo_root),
+    )
+
+
 def _validate_selection(options: PhotoSyncOptions) -> None:
     _validate_latest(options)
     if options.videos_only and options.skip_videos:
@@ -283,7 +304,7 @@ def _validate_selection(options: PhotoSyncOptions) -> None:
     ):
         if route and (
             _safe_relative_folder(route) != route
-            or _path_key(route.split("/")[0]) == SYNC_STATE_DIRECTORY
+            or SYNC_STATE_DIRECTORY in _path_key(route).split("/")
         ):
             raise PhotosServiceException(
                 "Photos routes must be safe relative subdirectories."
@@ -292,6 +313,8 @@ def _validate_selection(options: PhotoSyncOptions) -> None:
 
 def validate_photo_sync_options(options: PhotoSyncOptions) -> None:
     """Validate mutually exclusive settings before service access."""
+    if any((options.video_root, options.screenshot_root, options.live_photo_root)):
+        _destination_roots(options)
     _validate_selection(options)
     if options.auto_delete and options.keep_icloud_recent_days is not None:
         raise PhotosServiceException(
@@ -337,6 +360,17 @@ def run_photo_sync(  # noqa: S3776
     """Synchronize selected photo resources into a local output directory."""
 
     validate_photo_sync_options(options)
+    options = replace(
+        options,
+        video_root=options.video_root.resolve() if options.video_root else None,
+        screenshot_root=options.screenshot_root.resolve()
+        if options.screenshot_root
+        else None,
+        live_photo_root=options.live_photo_root.resolve()
+        if options.live_photo_root
+        else None,
+    )
+    destinations = _destination_roots(options)
     preview = options.dry_run or options.only_print_filenames
     params = getattr(service, "params", {})
     dsid = params.get("dsid")
@@ -348,8 +382,6 @@ def run_photo_sync(  # noqa: S3776
             "Automatic deletion requires an identified account."
         )
     new_parents = _missing_parents(options.directory)
-    if not preview:
-        options.directory.mkdir(parents=True, exist_ok=True)
     result = PhotoSyncResult(
         directory=str(options.directory),
         state_path=str(options.state_path()),
@@ -357,24 +389,17 @@ def run_photo_sync(  # noqa: S3776
         albums=list(options.normalized_albums()),
     )
 
-    state_backend = create_photo_sync_state(
-        options.state_path(),
-        ephemeral=preview and not options.state_path().exists(),
-        preview=preview,
-    )
-
-    registry_path = options.directory / SYNC_STATE_DIRECTORY / "paths.sqlite3"
-    if registry_path.parent.is_symlink() or registry_path.is_symlink():
-        raise PhotosServiceException("Refusing redirected destination sync state.")
-    registry_backend = create_photo_sync_state(
-        registry_path, ephemeral=preview and not registry_path.exists(), preview=preview
-    )
     scope = json.dumps([str(options.state_path().resolve()), owner])
-    with (
-        nullcontext() if preview else lock_photo_destination(options.directory),
-        state_backend as state,
-        registry_backend as registry,
-    ):
+    with ExitStack() as stack:
+        claims = _open_destination_claims(stack, destinations, preview=preview)
+        registry = claims.registries[destinations.main]
+        state = stack.enter_context(
+            create_photo_sync_state(
+                options.state_path(),
+                ephemeral=preview and not options.state_path().exists(),
+                preview=preview,
+            )
+        )
         if not state.bind_owner(owner):
             raise PhotosServiceException("Photo sync state belongs to another account.")
         selected_library = _resolve_library(service, options.library)
@@ -448,7 +473,7 @@ def run_photo_sync(  # noqa: S3776
                 consecutive_seen = 0
                 continue
             if options.xmp_only:
-                _export_sidecar(asset, options, result, reserved_paths)
+                _export_sidecar(asset, options, result, reserved_paths, destinations)
                 continue
             refreshes_before = getattr(asset, "_download_refreshes", 0)
             resources = _select_resources(asset, options)
@@ -480,7 +505,7 @@ def run_photo_sync(  # noqa: S3776
                     else _routed_path(asset, resource, resource_key, options)
                 )
                 try:
-                    target_path = _safe_target_path(options.directory, relative_path)
+                    target_path = _destination_target(destinations, relative_path)
                 except PhotosServiceException as exc:
                     _LOGGER.warning(
                         "Skipping resource with unsafe path '%s' under '%s': %s",
@@ -508,8 +533,11 @@ def run_photo_sync(  # noqa: S3776
                     and _is_current_file(target_path, manifest, resource, relative_path)
                     and manifest.edited == options.set_exif_datetime
                     and (
-                        options.keep_icloud_recent_days is None
-                        or _owned_verified(registry, claimant, target_path, manifest)
+                        (
+                            options.keep_icloud_recent_days is None
+                            and not Path(relative_path).is_absolute()
+                        )
+                        or claims.verified(claimant, target_path, manifest)
                     )
                 )
                 if (
@@ -582,12 +610,10 @@ def run_photo_sync(  # noqa: S3776
                     resource_key=resource_key,
                     reserved_paths=reserved_paths,
                     tracked_paths=tracked_paths,
-                    directory=options.directory,
-                    path_available=partial(
-                        _claim_available, registry, claimant=claimant
-                    ),
+                    directory=destinations.main,
+                    path_available=partial(claims.available, claimant=claimant),
                 )
-                target_path = _safe_target_path(options.directory, relative_path)
+                target_path = _destination_target(destinations, relative_path)
                 reserved_paths.add(_path_key(relative_path))
                 asset_paths.append(relative_path)
                 action = "listed" if options.only_print_filenames else "downloaded"
@@ -659,7 +685,7 @@ def run_photo_sync(  # noqa: S3776
                 )
                 entry.file_identity = identity
                 entry.source_digest = source_digest
-                _store_claim(registry, claimant, entry)
+                claims.store(claimant, entry)
                 state.upsert_resource(entry)
                 confirmed.append(entry)
                 result.items.append(
@@ -1081,12 +1107,15 @@ def _matches_asset(asset: Any, options: PhotoSyncOptions) -> bool:
 
 def _routed_path(asset: Any, resource: Any, key: str, options: PhotoSyncOptions) -> str:
     route = ""
+    root = None
     if key.endswith("_video"):
-        route = options.live_photo_directory
+        route, root = options.live_photo_directory, options.live_photo_root
     elif asset.item_type == "movie":
-        route = options.video_directory
-    elif options.screenshot_directory and getattr(asset, "is_screenshot", False):
-        route = options.screenshot_directory
+        route, root = options.video_directory, options.video_root
+    elif getattr(asset, "is_screenshot", False):
+        route, root = options.screenshot_directory, options.screenshot_root
+    if root is not None:
+        route = (root / route).as_posix()
     return (
         PurePosixPath(route)
         / _render_relative_path(asset, resource, options.folder_structure)
@@ -1094,7 +1123,11 @@ def _routed_path(asset: Any, resource: Any, key: str, options: PhotoSyncOptions)
 
 
 def _export_sidecar(
-    asset: Any, options: PhotoSyncOptions, result: PhotoSyncResult, reserved: set[str]
+    asset: Any,
+    options: PhotoSyncOptions,
+    result: PhotoSyncResult,
+    reserved: set[str],
+    destinations: DestinationRoots,
 ) -> None:
     # Match the extension chosen by the media mapper, even without a CDN URL.
     original = getattr(asset, "resources", {}).get("original") or asset
@@ -1106,8 +1139,8 @@ def _export_sidecar(
         return
     reserved.add(_path_key(name))
     try:
-        path = _safe_target_path(options.directory, relative)
-        sidecar = _safe_target_path(options.directory, name)
+        path = _destination_target(destinations, relative)
+        sidecar = _destination_target(destinations, name)
         if not has_exportable_xmp(record):
             _record_skip(result, asset.id, "xmp", name, "missing-metadata")
             return
@@ -1581,6 +1614,64 @@ def _stat_identity(stat: os.stat_result) -> str:
         f"{stat.st_dev}:{stat.st_ino}:{stat.st_size}:"
         f"{stat.st_mtime_ns}:{birthtime}:{stat.st_ctime_ns}"
     )
+
+
+def _destination_target(destinations: DestinationRoots, locator: str) -> Path:
+    root, relative = destinations.location(locator)
+    return _safe_target_path(root, relative)
+
+
+@dataclass(slots=True)
+class _DestinationClaims:
+    """Keep manifests global to the sync and claims relative to each physical root."""
+
+    roots: DestinationRoots
+    registries: dict[Path, PhotoSyncState]
+
+    def available(self, locator: str, claimant: str) -> bool:
+        """Check the registry shared by every sync writing to this root."""
+        root, relative = self.roots.location(locator)
+        return _claim_available(self.registries[root], relative, claimant)
+
+    def store(self, claimant: str, entry: SyncedPhotoResource) -> None:
+        """Persist a claim using the root-relative name, not the manifest locator."""
+        root, relative = self.roots.location(entry.relative_path)
+        _store_claim(
+            self.registries[root], claimant, replace(entry, relative_path=relative)
+        )
+
+    def verified(self, claimant: str, path: Path, entry: SyncedPhotoResource) -> bool:
+        """Verify ownership and content in the registry for the actual destination."""
+        root, relative = self.roots.location(entry.relative_path)
+        return _owned_verified(
+            self.registries[root],
+            claimant,
+            path,
+            replace(entry, relative_path=relative),
+        )
+
+
+def _open_destination_claims(
+    stack: ExitStack, destinations: DestinationRoots, *, preview: bool
+) -> _DestinationClaims:
+    # Validate all destinations before creating any and acquire every writer lock
+    # before opening the manifest or any registry.
+    roots = destinations.ordered()
+    for root in roots:
+        destinations.registry_path(root)
+    if not preview:
+        for root in roots:
+            root.mkdir(parents=True, exist_ok=True)
+            stack.enter_context(lock_photo_destination(root))
+    registries = {}
+    for root in roots:
+        path = destinations.registry_path(root)
+        registries[root] = stack.enter_context(
+            create_photo_sync_state(
+                path, ephemeral=preview and not path.exists(), preview=preview
+            )
+        )
+    return _DestinationClaims(destinations, registries)
 
 
 def _claim_available(

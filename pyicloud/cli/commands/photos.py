@@ -209,6 +209,9 @@ def _build_photo_sync_options(
     video_directory: str = "",
     screenshot_directory: str = "",
     live_photo_directory: str = "",
+    video_root: Path | None = None,
+    screenshot_root: Path | None = None,
+    live_photo_root: Path | None = None,
     xmp_only: bool = False,
     latest: int | None = None,
     resume: bool = False,
@@ -244,6 +247,9 @@ def _build_photo_sync_options(
         video_directory=video_directory,
         screenshot_directory=screenshot_directory,
         live_photo_directory=live_photo_directory,
+        video_root=video_root,
+        screenshot_root=screenshot_root,
+        live_photo_root=live_photo_root,
         xmp_only=xmp_only,
         resume=resume,
     )
@@ -1050,6 +1056,17 @@ def photos_sync(
     live_photo_directory: str = typer.Option(
         "", "--live-photo-directory", help="Live Photo video subdirectory."
     ),
+    video_root: Path | None = typer.Option(
+        None, "--video-root", help="Absolute destination root for movies."
+    ),
+    screenshot_root: Path | None = typer.Option(
+        None, "--screenshot-root", help="Absolute destination root for screenshots."
+    ),
+    live_photo_root: Path | None = typer.Option(
+        None,
+        "--live-photo-root",
+        help="Absolute destination root for Live Photo videos.",
+    ),
     xmp_only: bool = typer.Option(
         False, "--xmp-only", help="Export only XMP metadata without downloading media."
     ),
@@ -1102,6 +1119,9 @@ def photos_sync(
         video_directory=video_directory,
         screenshot_directory=screenshot_directory,
         live_photo_directory=live_photo_directory,
+        video_root=video_root,
+        screenshot_root=screenshot_root,
+        live_photo_root=live_photo_root,
         xmp_only=xmp_only,
         resume=resume,
     )
@@ -1278,6 +1298,17 @@ def photos_watch(  # noqa: S3776
     live_photo_directory: str = typer.Option(
         "", "--live-photo-directory", help="Live Photo video subdirectory."
     ),
+    video_root: Path | None = typer.Option(
+        None, "--video-root", help="Absolute destination root for movies."
+    ),
+    screenshot_root: Path | None = typer.Option(
+        None, "--screenshot-root", help="Absolute destination root for screenshots."
+    ),
+    live_photo_root: Path | None = typer.Option(
+        None,
+        "--live-photo-root",
+        help="Absolute destination root for Live Photo videos.",
+    ),
     xmp_only: bool = typer.Option(
         False, "--xmp-only", help="Export only XMP metadata without downloading media."
     ),
@@ -1343,6 +1374,9 @@ def photos_watch(  # noqa: S3776
         video_directory=video_directory,
         screenshot_directory=screenshot_directory,
         live_photo_directory=live_photo_directory,
+        video_root=video_root,
+        screenshot_root=screenshot_root,
+        live_photo_root=live_photo_root,
         xmp_only=xmp_only,
         resume=resume,
     )

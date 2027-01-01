@@ -10,6 +10,8 @@ Releases from `2.0.0b6` up to `2.7.0` follow [Semantic Versioning](https://semve
 
 ### Added
 
+- Route Photos movies, screenshots and Live Photo companions to independent destination roots with separate ownership registries.
+
 - Select the latest N matching Photos assets with `--latest` in sync and watch.
 
 - Filter Photos sync and watch by filename, capture time or media type, route files to subdirectories and export XMP without downloading media.

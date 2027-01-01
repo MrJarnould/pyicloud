@@ -128,6 +128,29 @@ icloud photos sync --directory ./archive --since 2026-01-01 --until 2026-12-31 \
 icloud photos sync --directory ./metadata --xmp-only
 ```
 
+For independent storage locations, sync and watch also accept
+`--video-root`, `--screenshot-root` and `--live-photo-root`:
+
+```bash
+icloud photos sync --directory ./archive \
+  --video-root /Volumes/Movies \
+  --screenshot-root /Volumes/Screenshots \
+  --live-photo-root /Volumes/Motion --dry-run
+```
+
+These roots must be absolute, disjoint from the primary destination and from
+sync state; two media types may share the same external root. Relative routing
+options and the folder template operate inside the chosen root. XMP exports
+follow the still or standalone movie; a Live Photo companion follows its own
+root. Each root has its own shared path registry and writer lock, while the
+sync manifest and resume cache stay with the primary destination. Ensure
+external volumes are mounted before a real run, which creates missing
+directories. Preview does not create directories or state. Result paths outside the primary root
+are absolute. Files are published atomically in their own destination, not
+moved between volumes; each filesystem must support hard links and SQLite
+locking. Failed transfers do not roll back other completed files. As with other custom routes, automatic local deletion and remote
+retention are not permitted.
+
 Repeat either filename option to match any of its shell patterns. Exclusions
 win. Matching ignores case and normalizes Unicode on the original asset name,
 so a Live Photo stays together. Use `--skip-screenshots` to omit screenshots
